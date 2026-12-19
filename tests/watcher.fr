@@ -1,0 +1,382 @@
+//! Integration tests for `notify::Watcher` and `notify::Debouncer`.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, RecvTimeoutError},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use notify::{Debouncer, ErrorKind, Event, EventKind, RecursiveMode, Watcher};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> TempDir {
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let pid = std::process::id();
+        let name = format!("fero_notify_test_{}_{}_{}", prefix, pid, id);
+        let path = std::env::temp_dir().join(name.as_str());
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        TempDir { path }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_path()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn path_matches(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.file_name(), b.file_name()) {
+        (Some(fa), Some(fb)) if fa == fb => match (fs::canonicalize(a), fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn event_has_path(ev: &Event, target: &Path) -> bool {
+    for p in ev.paths.iter() {
+        if path_matches(p.as_path(), target) {
+            return true;
+        }
+    }
+    false
+}
+
+fn wait_for_event<F: Fn(&Event) -> bool>(
+    rx: &mpsc::Receiver<Event>,
+    timeout: Duration,
+    pred: F,
+) -> Option<Event> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let rem = deadline.duration_since(now);
+        match rx.recv_timeout(rem) {
+            Ok(ev) => {
+                if pred(&ev) {
+                    return Some(ev);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+fn drain_events(rx: &mpsc::Receiver<Event>, settle: Duration) {
+    thread::sleep(settle);
+    while rx.try_recv().is_ok() {}
+}
+
+#[test]
+fn watch_create_modify_rename_remove() {
+    let dir = TempDir::new("lifecycle");
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = Watcher::new(tx).expect("create watcher");
+    watcher
+        .watch(dir.path(), RecursiveMode::NonRecursive)
+        .expect("watch dir");
+
+    let file_a = dir.path().join("alpha.txt");
+    let file_b = dir.path().join("beta.txt");
+
+    // Create
+    fs::write(&file_a, "initial").expect("create file");
+    let created = wait_for_event(&rx, Duration::from_secs(3), |ev| {
+        ev.kind == EventKind::Create && event_has_path(ev, &file_a)
+    });
+    assert!(created.is_some(), "expected Create event for alpha.txt");
+
+    // Drain any OS follow-up Modify from the initial write.
+    drain_events(&rx, Duration::from_millis(50));
+
+    // Modify
+    fs::write(&file_a, "updated contents").expect("modify file");
+    let modified = wait_for_event(&rx, Duration::from_secs(3), |ev| {
+        ev.kind == EventKind::Modify && event_has_path(ev, &file_a)
+    });
+    assert!(modified.is_some(), "expected Modify event for alpha.txt");
+
+    drain_events(&rx, Duration::from_millis(50));
+
+    // Rename
+    fs::rename(&file_a, &file_b).expect("rename file");
+    let renamed = wait_for_event(&rx, Duration::from_secs(3), |ev| {
+        ev.kind == EventKind::Rename
+            && (event_has_path(ev, &file_a) || event_has_path(ev, &file_b))
+    });
+    assert!(
+        renamed.is_some(),
+        "expected Rename event for alpha.txt -> beta.txt"
+    );
+
+    drain_events(&rx, Duration::from_millis(50));
+
+    // Remove
+    fs::remove_file(&file_b).expect("remove file");
+    let removed = wait_for_event(&rx, Duration::from_secs(3), |ev| {
+        ev.kind == EventKind::Remove && event_has_path(ev, &file_b)
+    });
+    assert!(removed.is_some(), "expected Remove event for beta.txt");
+}
+
+#[test]
+fn watch_recursive_subdirectory() {
+    let dir = TempDir::new("recursive");
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = Watcher::new(tx).expect("create watcher");
+    watcher
+        .watch(dir.path(), RecursiveMode::Recursive)
+        .expect("watch recursive");
+
+    let sub = dir.path().join("nested");
+    let deep = sub.join("deep.txt");
+
+    fs::create_dir(&sub).expect("create subdir");
+    let sub_created = wait_for_event(&rx, Duration::from_secs(3), |ev| {
+        ev.kind == EventKind::Create && event_has_path(ev, &sub)
+    });
+    assert!(sub_created.is_some(), "expected Create event for subdir");
+
+    fs::write(&deep, "hello nested").expect("create nested file");
+    let deep_created = wait_for_event(&rx, Duration::from_secs(3), |ev| {
+        ev.kind == EventKind::Create && event_has_path(ev, &deep)
+    });
+    assert!(
+        deep_created.is_some(),
+        "expected Create event for nested/deep.txt"
+    );
+
+    drain_events(&rx, Duration::from_millis(50));
+
+    fs::write(&deep, "modified nested").expect("modify nested file");
+    let deep_modified = wait_for_event(&rx, Duration::from_secs(3), |ev| {
+        ev.kind == EventKind::Modify && event_has_path(ev, &deep)
+    });
+    assert!(
+        deep_modified.is_some(),
+        "expected Modify event for nested/deep.txt"
+    );
+}
+
+#[test]
+fn watch_single_file_filters_siblings() {
+    let dir = TempDir::new("single_file");
+    let target = dir.path().join("target.txt");
+    let sibling = dir.path().join("sibling.txt");
+    fs::write(&target, "v1").expect("seed target");
+    fs::write(&sibling, "s1").expect("seed sibling");
+
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = Watcher::new(tx).expect("create watcher");
+    watcher
+        .watch(&target, RecursiveMode::NonRecursive)
+        .expect("watch single file");
+
+    // Modify unrelated sibling first, then target.
+    fs::write(&sibling, "s2").expect("modify sibling");
+    thread::sleep(Duration::from_millis(50));
+    fs::write(&target, "v2").expect("modify target");
+
+    let mut saw_target = false;
+    let mut saw_sibling = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let rem = deadline.duration_since(Instant::now());
+        match rx.recv_timeout(rem) {
+            Ok(ev) => {
+                if event_has_path(&ev, &sibling) {
+                    saw_sibling = true;
+                }
+                if ev.kind == EventKind::Modify && event_has_path(&ev, &target) {
+                    saw_target = true;
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    assert!(saw_target, "expected Modify event for target.txt");
+    assert!(
+        !saw_sibling,
+        "single-file watch must ignore sibling.txt events"
+    );
+}
+
+#[test]
+fn watch_with_callback_receives_events() {
+    let dir = TempDir::new("callback");
+    let seen: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_cb = seen.clone();
+
+    let mut watcher = Watcher::with_callback(move |ev| {
+        if let Ok(mut guard) = seen_cb.lock() {
+            guard.push(ev);
+        }
+    })
+    .expect("create callback watcher");
+    watcher
+        .watch(dir.path(), RecursiveMode::NonRecursive)
+        .expect("watch dir");
+
+    let file = dir.path().join("cb.txt");
+    fs::write(&file, "callback test").expect("write file");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut found = false;
+    while Instant::now() < deadline {
+        if let Ok(guard) = seen.lock() {
+            for ev in guard.iter() {
+                if ev.kind == EventKind::Create && event_has_path(ev, &file) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if found {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(found, "callback watcher did not receive Create event");
+}
+
+#[test]
+fn unwatch_and_error_cases() {
+    let dir = TempDir::new("unwatch");
+    let missing = dir.path().join("does_not_exist");
+
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = Watcher::new(tx).expect("create watcher");
+
+    let err = watcher
+        .watch(&missing, RecursiveMode::NonRecursive)
+        .expect_err("watching nonexistent path should fail");
+    assert_eq!(err.kind(), ErrorKind::PathNotFound);
+
+    let err2 = watcher
+        .unwatch(dir.path())
+        .expect_err("unwatching unwatched path should fail");
+    assert_eq!(err2.kind(), ErrorKind::WatchNotFound);
+
+    watcher
+        .watch(dir.path(), RecursiveMode::NonRecursive)
+        .expect("watch dir");
+    watcher.unwatch(dir.path()).expect("unwatch dir");
+
+    drain_events(&rx, Duration::from_millis(30));
+
+    let after = dir.path().join("after_unwatch.txt");
+    fs::write(&after, "ignored").expect("write after unwatch");
+    let unexpected = wait_for_event(&rx, Duration::from_millis(250), |ev| {
+        event_has_path(ev, &after)
+    });
+    assert!(
+        unexpected.is_none(),
+        "no events should arrive after unwatch"
+    );
+}
+
+#[test]
+fn drop_watcher_exits_cleanly_without_hang() {
+    let dir = TempDir::new("drop_clean");
+    let (tx, _rx) = mpsc::channel();
+    let mut watcher = Watcher::new(tx).expect("create watcher");
+    watcher
+        .watch(dir.path(), RecursiveMode::Recursive)
+        .expect("watch dir");
+
+    let start = Instant::now();
+    drop(watcher);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "dropping watcher took too long: {:?}",
+        elapsed
+    );
+}
+
+#[test]
+fn debouncer_coalesces_rapid_writes() {
+    let dir = TempDir::new("debouncer");
+    let file = dir.path().join("burst.txt");
+    fs::write(&file, "seed").expect("seed file");
+
+    let (tx, rx) = mpsc::channel();
+    let mut debouncer =
+        Debouncer::new(Duration::from_millis(150), tx).expect("create debouncer");
+    debouncer
+        .watch(dir.path(), RecursiveMode::NonRecursive)
+        .expect("watch dir");
+
+    // Emit a rapid burst of 8 modifications inside a single debounce window.
+    for i in 0..8 {
+        let payload = format!("iteration-{}", i);
+        fs::write(&file, payload.as_bytes()).expect("burst write");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut matching_batch: Option<Vec<Event>> = None;
+    while Instant::now() < deadline {
+        let rem = deadline.duration_since(Instant::now());
+        match rx.recv_timeout(rem) {
+            Ok(batch) => {
+                let hits = batch
+                    .iter()
+                    .filter(|ev| event_has_path(ev, &file))
+                    .count();
+                if hits > 0 {
+                    matching_batch = Some(batch);
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let batch = matching_batch.expect("expected debounced batch for burst.txt");
+    let file_events: Vec<&Event> = batch
+        .iter()
+        .filter(|ev| event_has_path(ev, &file))
+        .collect();
+    assert_eq!(
+        file_events.len(),
+        1,
+        "rapid burst should coalesce into a single event per path, got: {:?}",
+        file_events
+    );
+    assert_eq!(file_events[0].kind, EventKind::Modify);
+
+    let drop_start = Instant::now();
+    drop(debouncer);
+    assert!(
+        drop_start.elapsed() < Duration::from_secs(1),
+        "dropping debouncer took too long"
+    );
+}

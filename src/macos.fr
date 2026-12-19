@@ -1,0 +1,815 @@
+//! macOS filesystem watcher backend using `kqueue` (`EVFILT_VNODE`)
+//! multiplexed with a self-pipe (`EVFILT_READ`).
+//!
+//! Uses only `libSystem.B.dylib` symbols (no extra framework linking required)
+//! and supports recursive directory trees, single-file watches, rename pairing,
+//! and atomic save replacement.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread::{self, JoinHandle},
+};
+
+use crate::{Error, Event, EventKind, EventSink, RecursiveMode, canonical_key, normalize_path};
+
+extern "C" {
+    #[link_name = "kqueue"]
+    fn c_kqueue() -> i32;
+    #[link_name = "kevent"]
+    fn c_kevent(
+        kq: i32,
+        changelist: *const KEvent,
+        nchanges: i32,
+        eventlist: *mut KEvent,
+        nevents: i32,
+        timeout: *const TimeSpec,
+    ) -> i32;
+    #[link_name = "open"]
+    fn c_open(path: *const u8, flags: i32, ...) -> i32;
+    #[link_name = "pipe"]
+    fn c_pipe(fds: *mut i32) -> i32;
+    #[link_name = "fcntl"]
+    fn c_fcntl(fd: i32, cmd: i32, ...) -> i32;
+    #[link_name = "read"]
+    fn c_read(fd: i32, buf: *mut u8, count: usize) -> isize;
+    #[link_name = "write"]
+    fn c_write(fd: i32, buf: *const u8, count: usize) -> isize;
+    #[link_name = "close"]
+    fn c_close(fd: i32) -> i32;
+}
+
+const EVFILT_READ: i16 = -1;
+const EVFILT_VNODE: i16 = -4;
+
+const EV_ADD: u16 = 0x0001;
+const EV_ENABLE: u16 = 0x0004;
+const EV_CLEAR: u16 = 0x0020;
+
+const NOTE_DELETE: u32 = 0x0000_0001;
+const NOTE_WRITE: u32 = 0x0000_0002;
+const NOTE_EXTEND: u32 = 0x0000_0004;
+const NOTE_ATTRIB: u32 = 0x0000_0008;
+const NOTE_RENAME: u32 = 0x0000_0020;
+const NOTE_REVOKE: u32 = 0x0000_0040;
+
+const VNODE_FILTER_FLAGS: u32 =
+    NOTE_DELETE | NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_RENAME | NOTE_REVOKE;
+
+const O_EVTONLY: i32 = 0x8000;
+const O_CLOEXEC: i32 = 0x0100_0000;
+const O_NONBLOCK: i32 = 0x0004;
+
+const F_SETFD: i32 = 2;
+const F_GETFL: i32 = 3;
+const F_SETFL: i32 = 4;
+const FD_CLOEXEC: i32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KEvent {
+    ident: usize,
+    filter: i16,
+    flags: u16,
+    fflags: u32,
+    data: isize,
+    udata: *mut u8,
+}
+
+impl KEvent {
+    fn zeroed() -> KEvent {
+        KEvent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TimeSpec {
+    tv_sec: isize,
+    tv_nsec: isize,
+}
+
+enum Command {
+    Watch {
+        root_path: PathBuf,
+        canonical_path: PathBuf,
+        watch_dir: PathBuf,
+        target_file: Option<String>,
+        recursive: bool,
+        reply: mpsc::Sender<Result<(), Error>>,
+    },
+    Unwatch {
+        root_path: PathBuf,
+        canonical_path: PathBuf,
+        reply: mpsc::Sender<Result<(), Error>>,
+    },
+    Stop,
+}
+
+struct RootWatch {
+    id: u64,
+    root_path: PathBuf,
+    canonical_path: PathBuf,
+    target_file: Option<String>,
+    recursive: bool,
+    fds: HashSet<i32>,
+}
+
+impl RootWatch {
+    fn matches_path(&self, norm: &Path, canon: &Path) -> bool {
+        self.root_path.as_path() == norm || self.canonical_path.as_path() == canon
+    }
+}
+
+struct NodeWatch {
+    path: PathBuf,
+    is_dir: bool,
+    children: HashMap<String, bool>,
+    root_id: u64,
+}
+
+struct State {
+    kq: i32,
+    next_root_id: u64,
+    roots: Vec<RootWatch>,
+    nodes: HashMap<i32, NodeWatch>,
+}
+
+impl State {
+    fn new(kq: i32) -> State {
+        State {
+            kq,
+            next_root_id: 1,
+            roots: Vec::new(),
+            nodes: HashMap::new(),
+        }
+    }
+
+    fn find_root_idx(&self, norm: &Path, canon: &Path) -> Option<usize> {
+        for (i, r) in self.roots.iter().enumerate() {
+            if r.matches_path(norm, canon) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn find_root_by_id(&self, id: u64) -> Option<usize> {
+        for (i, r) in self.roots.iter().enumerate() {
+            if r.id == id {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn open_and_register_fd(&self, path: &Path) -> Result<i32, Error> {
+        let c_path = c_string_bytes(path.to_string_lossy().as_ref());
+        let fd = unsafe { c_open(c_path.as_ptr(), O_EVTONLY | O_CLOEXEC) };
+        if fd < 0 {
+            return Err(Error::io(
+                format!("open(O_EVTONLY) failed for {}", path.display()),
+                Some(path.to_path_buf()),
+            ));
+        }
+
+        let kev = KEvent {
+            ident: fd as usize,
+            filter: EVFILT_VNODE,
+            flags: EV_ADD | EV_ENABLE | EV_CLEAR,
+            fflags: VNODE_FILTER_FLAGS,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let rc = unsafe {
+            c_kevent(
+                self.kq,
+                &kev as *const KEvent,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if rc < 0 {
+            unsafe { c_close(fd) };
+            return Err(Error::io(
+                format!("kevent(EVFILT_VNODE) failed for {}", path.display()),
+                Some(path.to_path_buf()),
+            ));
+        }
+        Ok(fd)
+    }
+
+    fn register_file(&mut self, root_id: u64, root_fds: &mut HashSet<i32>, path: &Path) {
+        if let Ok(fd) = self.open_and_register_fd(path) {
+            root_fds.insert(fd);
+            self.nodes.insert(
+                fd,
+                NodeWatch {
+                    path: path.to_path_buf(),
+                    is_dir: false,
+                    children: HashMap::new(),
+                    root_id,
+                },
+            );
+        }
+    }
+
+    fn register_dir_tree(
+        &mut self,
+        root_id: u64,
+        root_fds: &mut HashSet<i32>,
+        dir: &Path,
+        target_file: Option<&str>,
+        recursive: bool,
+        emit_existing: bool,
+        out_events: &mut Vec<Event>,
+    ) -> Result<(), Error> {
+        let fd = self.open_and_register_fd(dir)?;
+        let snapshot = read_dir_snapshot(dir);
+
+        root_fds.insert(fd);
+        self.nodes.insert(
+            fd,
+            NodeWatch {
+                path: dir.to_path_buf(),
+                is_dir: true,
+                children: snapshot.clone(),
+                root_id,
+            },
+        );
+
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        for (name, is_dir) in snapshot {
+            let child = dir.join(name.as_str());
+            let matches = match target_file {
+                None => true,
+                Some(t) => name.as_str() == t,
+            };
+            if emit_existing && matches {
+                out_events.push(Event::new(EventKind::Create, child.clone()));
+            }
+            if is_dir {
+                if recursive {
+                    subdirs.push(child);
+                }
+            } else if matches {
+                self.register_file(root_id, root_fds, &child);
+            }
+        }
+
+        if recursive {
+            for sub in subdirs {
+                let _ = self.register_dir_tree(
+                    root_id,
+                    root_fds,
+                    &sub,
+                    None,
+                    true,
+                    emit_existing,
+                    out_events,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn close_fd(&mut self, fd: i32) {
+        if let Some(node) = self.nodes.remove(&fd) {
+            if let Some(idx) = self.find_root_by_id(node.root_id) {
+                self.roots[idx].fds.remove(&fd);
+            }
+        }
+        unsafe {
+            c_close(fd);
+        }
+    }
+
+    fn close_subtree(&mut self, root_id: u64, prefix: &Path) {
+        let mut to_close: Vec<i32> = Vec::new();
+        for (&fd, node) in self.nodes.iter() {
+            if node.root_id == root_id
+                && (node.path.as_path() == prefix || node.path.starts_with(prefix))
+            {
+                to_close.push(fd);
+            }
+        }
+        for fd in to_close {
+            self.close_fd(fd);
+        }
+    }
+
+    fn remove_root(&mut self, root: RootWatch) {
+        for fd in root.fds {
+            self.nodes.remove(&fd);
+            unsafe {
+                c_close(fd);
+            }
+        }
+    }
+}
+
+pub(crate) struct Backend {
+    cmd_tx: mpsc::Sender<Command>,
+    kq: i32,
+    wake_rfd: i32,
+    wake_wfd: i32,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Backend {
+    pub(crate) fn new(sink: EventSink) -> Result<Backend, Error> {
+        let kq = unsafe { c_kqueue() };
+        if kq < 0 {
+            return Err(Error::io("kqueue() failed".to_string(), None));
+        }
+        unsafe {
+            let _ = c_fcntl(kq, F_SETFD, FD_CLOEXEC);
+        }
+
+        let mut pipe_fds: [i32; 2] = [-1, -1];
+        if unsafe { c_pipe(pipe_fds.as_mut_ptr()) } != 0 {
+            unsafe { c_close(kq) };
+            return Err(Error::io("pipe() failed".to_string(), None));
+        }
+        let wake_rfd = pipe_fds[0];
+        let wake_wfd = pipe_fds[1];
+        set_nonblock_cloexec(wake_rfd);
+        set_nonblock_cloexec(wake_wfd);
+
+        let wake_ev = KEvent {
+            ident: wake_rfd as usize,
+            filter: EVFILT_READ,
+            flags: EV_ADD | EV_ENABLE,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let rc = unsafe {
+            c_kevent(
+                kq,
+                &wake_ev as *const KEvent,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if rc < 0 {
+            unsafe {
+                c_close(kq);
+                c_close(wake_rfd);
+                c_close(wake_wfd);
+            }
+            return Err(Error::io("kevent(EVFILT_READ) failed".to_string(), None));
+        }
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
+        let handle = thread::spawn(move || {
+            watcher_loop(kq, wake_rfd, cmd_rx, sink);
+        });
+
+        Ok(Backend {
+            cmd_tx,
+            kq,
+            wake_rfd,
+            wake_wfd,
+            thread: Some(handle),
+        })
+    }
+
+    fn wake(&self) {
+        let byte: u8 = 1;
+        unsafe {
+            let _ = c_write(self.wake_wfd, &byte as *const u8, 1);
+        }
+    }
+
+    pub(crate) fn watch(&mut self, path: &Path, mode: RecursiveMode) -> Result<(), Error> {
+        let meta = fs::metadata(path).map_err(|_| Error::path_not_found(path.to_path_buf()))?;
+        let norm_path = normalize_path(path)?;
+        let canon_path = canonical_key(path);
+
+        let (watch_dir, target_file, recursive) = if meta.is_dir() {
+            (norm_path.clone(), None, mode == RecursiveMode::Recursive)
+        } else {
+            let parent = norm_path
+                .parent()
+                .ok_or_else(|| Error::path_not_found(norm_path.clone()))?
+                .to_path_buf();
+            let file_name = norm_path
+                .file_name()
+                .ok_or_else(|| Error::path_not_found(norm_path.clone()))?
+                .to_string_lossy()
+                .into_owned();
+            (parent, Some(file_name), false)
+        };
+
+        let (reply_tx, reply_rx) = mpsc::channel::<Result<(), Error>>();
+        self.cmd_tx
+            .send(Command::Watch {
+                root_path: norm_path,
+                canonical_path: canon_path,
+                watch_dir,
+                target_file,
+                recursive,
+                reply: reply_tx,
+            })
+            .map_err(|_| Error::closed())?;
+        self.wake();
+        reply_rx.recv().map_err(|_| Error::closed())?
+    }
+
+    pub(crate) fn unwatch(&mut self, path: &Path) -> Result<(), Error> {
+        let norm_path = normalize_path(path)?;
+        let canon_path = canonical_key(path);
+
+        let (reply_tx, reply_rx) = mpsc::channel::<Result<(), Error>>();
+        self.cmd_tx
+            .send(Command::Unwatch {
+                root_path: norm_path,
+                canonical_path: canon_path,
+                reply: reply_tx,
+            })
+            .map_err(|_| Error::closed())?;
+        self.wake();
+        reply_rx.recv().map_err(|_| Error::closed())?
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(Command::Stop);
+        self.wake();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        unsafe {
+            c_close(self.kq);
+            c_close(self.wake_rfd);
+            c_close(self.wake_wfd);
+        }
+    }
+}
+
+fn set_nonblock_cloexec(fd: i32) {
+    unsafe {
+        let _ = c_fcntl(fd, F_SETFD, FD_CLOEXEC);
+        let flags = c_fcntl(fd, F_GETFL);
+        if flags >= 0 {
+            let _ = c_fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        }
+    }
+}
+
+fn c_string_bytes(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() + 1);
+    out.extend_from_slice(s.as_bytes());
+    out.push(0);
+    out
+}
+
+fn drain_pipe(fd: i32) {
+    let mut buf: [u8; 64] = [0u8; 64];
+    loop {
+        let n = unsafe { c_read(fd, buf.as_mut_ptr(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+}
+
+fn read_dir_snapshot(dir: &Path) -> HashMap<String, bool> {
+    let mut map: HashMap<String, bool> = HashMap::new();
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return map,
+    };
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = match entry.file_type() {
+            Ok(ft) => ft.is_dir(),
+            Err(_) => false,
+        };
+        map.insert(name, is_dir);
+    }
+    map
+}
+
+fn watcher_loop(kq: i32, wake_rfd: i32, cmd_rx: mpsc::Receiver<Command>, mut sink: EventSink) {
+    let mut state = State::new(kq);
+    let mut events: [KEvent; 64] = [KEvent::zeroed(); 64];
+
+    loop {
+        let n = unsafe {
+            c_kevent(
+                kq,
+                std::ptr::null(),
+                0,
+                events.as_mut_ptr(),
+                events.len() as i32,
+                std::ptr::null(),
+            )
+        };
+        if n < 0 {
+            continue;
+        }
+        let count = n as usize;
+
+        let mut wake_triggered = false;
+        let mut dir_events: Vec<(i32, u32)> = Vec::new();
+        let mut file_events: Vec<(i32, u32)> = Vec::new();
+
+        for i in 0..count {
+            let ev = events[i];
+            if ev.filter == EVFILT_READ && ev.ident == wake_rfd as usize {
+                wake_triggered = true;
+            } else if ev.filter == EVFILT_VNODE {
+                let fd = ev.ident as i32;
+                if let Some(node) = state.nodes.get(&fd) {
+                    if node.is_dir {
+                        dir_events.push((fd, ev.fflags));
+                    } else {
+                        file_events.push((fd, ev.fflags));
+                    }
+                }
+            }
+        }
+
+        if wake_triggered {
+            drain_pipe(wake_rfd);
+            let mut stopped = false;
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                match cmd {
+                    Command::Watch {
+                        root_path,
+                        canonical_path,
+                        watch_dir,
+                        target_file,
+                        recursive,
+                        reply,
+                    } => {
+                        if let Some(existing_idx) = state.find_root_idx(&root_path, &canonical_path)
+                        {
+                            let old = state.roots.swap_remove(existing_idx);
+                            state.remove_root(old);
+                        }
+                        let root_id = state.next_root_id;
+                        state.next_root_id += 1;
+                        let mut fds: HashSet<i32> = HashSet::new();
+                        let mut ignored_events: Vec<Event> = Vec::new();
+                        let res = state.register_dir_tree(
+                            root_id,
+                            &mut fds,
+                            &watch_dir,
+                            target_file.as_deref(),
+                            recursive,
+                            false,
+                            &mut ignored_events,
+                        );
+                        match res {
+                            Ok(()) => {
+                                state.roots.push(RootWatch {
+                                    id: root_id,
+                                    root_path,
+                                    canonical_path,
+                                    target_file,
+                                    recursive,
+                                    fds,
+                                });
+                                let _ = reply.send(Ok(()));
+                            }
+                            Err(err) => {
+                                state.remove_root(RootWatch {
+                                    id: root_id,
+                                    root_path,
+                                    canonical_path,
+                                    target_file,
+                                    recursive,
+                                    fds,
+                                });
+                                let _ = reply.send(Err(err));
+                            }
+                        }
+                    }
+                    Command::Unwatch {
+                        root_path,
+                        canonical_path,
+                        reply,
+                    } => match state.find_root_idx(&root_path, &canonical_path) {
+                        Some(idx) => {
+                            let old = state.roots.swap_remove(idx);
+                            state.remove_root(old);
+                            let _ = reply.send(Ok(()));
+                        }
+                        None => {
+                            let _ = reply.send(Err(Error::watch_not_found(root_path)));
+                        }
+                    },
+                    Command::Stop => {
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+            if stopped {
+                break;
+            }
+        }
+
+        // Process directory updates first so removals/renames close stale child
+        // fds before we inspect file vnode events.
+        for (fd, fflags) in dir_events {
+            handle_dir_event(&mut state, fd, fflags, &mut sink);
+        }
+        for (fd, fflags) in file_events {
+            handle_file_event(&mut state, fd, fflags, &mut sink);
+        }
+    }
+
+    let roots = std::mem::take(&mut state.roots);
+    for root in roots {
+        state.remove_root(root);
+    }
+}
+
+fn handle_dir_event(state: &mut State, fd: i32, fflags: u32, sink: &mut EventSink) {
+    let (dir_path, old_children, root_id) = match state.nodes.get(&fd) {
+        Some(node) if node.is_dir => (node.path.clone(), node.children.clone(), node.root_id),
+        _ => return,
+    };
+
+    if (fflags & (NOTE_DELETE | NOTE_REVOKE)) != 0 {
+        state.close_subtree(root_id, &dir_path);
+        return;
+    }
+
+    let root_idx = match state.find_root_by_id(root_id) {
+        Some(i) => i,
+        None => return,
+    };
+    let recursive = state.roots[root_idx].recursive;
+    let target_file = state.roots[root_idx].target_file.clone();
+
+    let new_children = read_dir_snapshot(&dir_path);
+
+    let mut removed: Vec<(String, bool)> = Vec::new();
+    for (name, is_dir) in old_children.iter() {
+        if !new_children.contains_key(name) {
+            removed.push((name.clone(), *is_dir));
+        }
+    }
+
+    let mut added: Vec<(String, bool)> = Vec::new();
+    for (name, is_dir) in new_children.iter() {
+        if !old_children.contains_key(name) {
+            added.push((name.clone(), *is_dir));
+        }
+    }
+
+    if let Some(node) = state.nodes.get_mut(&fd) {
+        node.children = new_children;
+    }
+
+    if removed.len() == 1 && added.len() == 1 && removed[0].1 == added[0].1 {
+        let old_name = removed[0].0.clone();
+        let is_dir = removed[0].1;
+        let new_name = added[0].0.clone();
+        let old_path = dir_path.join(old_name.as_str());
+        let new_path = dir_path.join(new_name.as_str());
+
+        let matched = match &target_file {
+            None => true,
+            Some(t) => old_name.as_str() == t.as_str() || new_name.as_str() == t.as_str(),
+        };
+
+        state.close_subtree(root_id, &old_path);
+
+        if is_dir {
+            if recursive {
+                if let Some(ridx) = state.find_root_by_id(root_id) {
+                    let mut fds = std::mem::take(&mut state.roots[ridx].fds);
+                    let mut ignored_events: Vec<Event> = Vec::new();
+                    let _ = state.register_dir_tree(
+                        root_id,
+                        &mut fds,
+                        &new_path,
+                        None,
+                        true,
+                        false,
+                        &mut ignored_events,
+                    );
+                    state.roots[ridx].fds = fds;
+                }
+            }
+        } else {
+            let watch_new = match &target_file {
+                None => true,
+                Some(t) => new_name.as_str() == t.as_str(),
+            };
+            if watch_new {
+                if let Some(ridx) = state.find_root_by_id(root_id) {
+                    let mut fds = std::mem::take(&mut state.roots[ridx].fds);
+                    state.register_file(root_id, &mut fds, &new_path);
+                    state.roots[ridx].fds = fds;
+                }
+            }
+        }
+
+        if matched {
+            sink.send(Event::rename(old_path, new_path));
+        }
+        return;
+    }
+
+    for (name, _is_dir) in removed {
+        let p = dir_path.join(name.as_str());
+        state.close_subtree(root_id, &p);
+        let matched = match &target_file {
+            None => true,
+            Some(t) => name.as_str() == t.as_str(),
+        };
+        if matched {
+            sink.send(Event::new(EventKind::Remove, p));
+        }
+    }
+
+    for (name, is_dir) in added {
+        let p = dir_path.join(name.as_str());
+        let matched = match &target_file {
+            None => true,
+            Some(t) => name.as_str() == t.as_str(),
+        };
+        if matched {
+            sink.send(Event::new(EventKind::Create, p.clone()));
+        }
+        if is_dir {
+            if recursive {
+                if let Some(ridx) = state.find_root_by_id(root_id) {
+                    let mut fds = std::mem::take(&mut state.roots[ridx].fds);
+                    let mut created_events: Vec<Event> = Vec::new();
+                    let _ = state.register_dir_tree(
+                        root_id,
+                        &mut fds,
+                        &p,
+                        None,
+                        true,
+                        true,
+                        &mut created_events,
+                    );
+                    state.roots[ridx].fds = fds;
+                    for ev in created_events {
+                        sink.send(ev);
+                    }
+                }
+            }
+        } else if matched {
+            if let Some(ridx) = state.find_root_by_id(root_id) {
+                let mut fds = std::mem::take(&mut state.roots[ridx].fds);
+                state.register_file(root_id, &mut fds, &p);
+                state.roots[ridx].fds = fds;
+            }
+        }
+    }
+}
+
+fn handle_file_event(state: &mut State, fd: i32, fflags: u32, sink: &mut EventSink) {
+    let (file_path, root_id) = match state.nodes.get(&fd) {
+        Some(node) if !node.is_dir => (node.path.clone(), node.root_id),
+        _ => return,
+    };
+
+    if (fflags & (NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE)) != 0 {
+        state.close_fd(fd);
+        // Atomic save replacement: the old inode was unlinked/renamed while a
+        // new file now occupies the same path. Re-open the new inode and report
+        // a Modify event.
+        if file_path.exists() {
+            if let Some(ridx) = state.find_root_by_id(root_id) {
+                let mut fds = std::mem::take(&mut state.roots[ridx].fds);
+                state.register_file(root_id, &mut fds, &file_path);
+                state.roots[ridx].fds = fds;
+            }
+            sink.send(Event::new(EventKind::Modify, file_path));
+        }
+        return;
+    }
+
+    if (fflags & (NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB)) != 0 {
+        sink.send(Event::new(EventKind::Modify, file_path));
+    }
+}

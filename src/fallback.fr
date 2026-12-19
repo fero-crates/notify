@@ -1,0 +1,27 @@
+//! Fallback stub backend for unsupported targets (e.g., JS / Wasm).
+
+use std::path::Path;
+
+use crate::{Error, EventSink, RecursiveMode};
+
+pub(crate) struct Backend;
+
+impl Backend {
+    pub(crate) fn new(_sink: EventSink) -> Result<Backend, Error> {
+        Err(Error::unsupported(
+            "filesystem watching is not supported on this platform",
+        ))
+    }
+
+    pub(crate) fn watch(&mut self, _path: &Path, _mode: RecursiveMode) -> Result<(), Error> {
+        Err(Error::unsupported(
+            "filesystem watching is not supported on this platform",
+        ))
+    }
+
+    pub(crate) fn unwatch(&mut self, _path: &Path) -> Result<(), Error> {
+        Err(Error::unsupported(
+            "filesystem watching is not supported on this platform",
+        ))
+    }
+}

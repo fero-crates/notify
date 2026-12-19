@@ -1,0 +1,342 @@
+//! Zero-dependency, cross-platform filesystem change watcher with a built-in
+//! event debouncer.
+//!
+//! `notify` watches directories (recursively or non-recursively) and individual
+//! files using each operating system's native notification mechanism:
+//!
+//! - **Windows**: `ReadDirectoryChangesW` with `OVERLAPPED` I/O and
+//!   `WaitForMultipleObjects` wake signaling.
+//! - **Linux**: `inotify` (`inotify_init1`) multiplexed with a self-pipe via
+//!   `poll`.
+//! - **macOS**: `kqueue` (`EVFILT_VNODE`) multiplexed with a self-pipe via
+//!   `EVFILT_READ` and recursive directory tracking.
+//! - **JS / Wasm**: stub returning [`ErrorKind::Unsupported`].
+//!
+//! Dropping a [`Watcher`] or [`Debouncer`] cleanly signals its background
+//! thread to exit and joins it with zero handle or file descriptor leaks.
+//!
+//! # Quick Start
+//!
+//! ```ignore
+//! use std::path::Path;
+//! use std::sync::mpsc;
+//! use notify::{RecursiveMode, Watcher};
+//!
+//! let (tx, rx) = mpsc::channel();
+//! let mut watcher = Watcher::new(tx).expect("create watcher");
+//! watcher.watch(Path::new("."), RecursiveMode::Recursive).expect("watch");
+//!
+//! while let Ok(event) = rx.recv() {
+//!     println!("{:?}: {:?}", event.kind, event.paths);
+//! }
+//! ```
+//!
+//! For bursty editor saves or build tools, wrap watching in [`Debouncer`] (or
+//! call [`coalesce_events`] directly):
+//!
+//! ```
+//! use std::path::PathBuf;
+//!
+//! use notify::{Event, EventKind, coalesce_events};
+//!
+//! let p = PathBuf::from("main.fr");
+//! let events = vec![
+//!     Event::new(EventKind::Create, p.clone()),
+//!     Event::new(EventKind::Modify, p.clone()),
+//! ];
+//! assert_eq!(
+//!     coalesce_events(&events),
+//!     vec![Event::new(EventKind::Create, p)]
+//! );
+//! ```
+
+mod debounce;
+
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+use windows as platform;
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos as platform;
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "js")))]
+mod linux;
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "js")))]
+use linux as platform;
+
+#[cfg(target_os = "js")]
+mod fallback;
+use std::{
+    fmt,
+    path::{Component, Path, PathBuf},
+    sync::mpsc,
+};
+
+pub use debounce::{Debouncer, coalesce_events};
+#[cfg(target_os = "js")]
+use fallback as platform;
+
+/// Controls whether watching a directory also watches nested subdirectories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecursiveMode {
+    /// Watch the target directory and all nested subdirectories recursively.
+    Recursive,
+    /// Watch only the target path (and its direct children if it is a
+    /// directory).
+    NonRecursive,
+}
+
+/// The kind of filesystem change reported by an [`Event`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    /// A file or directory was created.
+    Create,
+    /// A file or directory was modified (content or metadata).
+    Modify,
+    /// A file or directory was removed.
+    Remove,
+    /// A file or directory was renamed or moved.
+    Rename,
+    /// Any other or uncategorized filesystem notification.
+    Other,
+}
+
+/// A filesystem change notification produced by a [`Watcher`] or [`Debouncer`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Event {
+    /// The kind of change observed.
+    pub kind: EventKind,
+    /// Affected path(s).
+    ///
+    /// For paired [`EventKind::Rename`] events, `paths` contains `[from, to]`.
+    /// For all other events, `paths` contains `[path]`.
+    pub paths: Vec<PathBuf>,
+}
+
+impl Event {
+    /// Creates an event affecting a single path.
+    pub fn new(kind: EventKind, path: PathBuf) -> Event {
+        Event {
+            kind,
+            paths: vec![path],
+        }
+    }
+
+    /// Creates a [`EventKind::Rename`] event recording both the source and
+    /// destination paths (`[from, to]`).
+    pub fn rename(from: PathBuf, to: PathBuf) -> Event {
+        Event {
+            kind: EventKind::Rename,
+            paths: vec![from, to],
+        }
+    }
+}
+
+/// Broad categories of errors returned by [`Watcher`] and [`Debouncer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// The requested path does not exist.
+    PathNotFound,
+    /// Attempted to unwatch a path that is not currently watched.
+    WatchNotFound,
+    /// An underlying operating system or I/O error occurred.
+    Io,
+    /// Filesystem watching is not supported on this platform.
+    Unsupported,
+    /// The background watcher thread stopped unexpectedly.
+    Closed,
+}
+
+/// An error returned by [`Watcher`] or [`Debouncer`] operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    kind: ErrorKind,
+    message: String,
+    path: Option<PathBuf>,
+}
+
+impl Error {
+    pub(crate) fn new(kind: ErrorKind, message: String, path: Option<PathBuf>) -> Error {
+        Error {
+            kind,
+            message,
+            path,
+        }
+    }
+
+    pub(crate) fn path_not_found(path: PathBuf) -> Error {
+        Error::new(
+            ErrorKind::PathNotFound,
+            format!("path not found: {}", path.display()),
+            Some(path),
+        )
+    }
+
+    pub(crate) fn watch_not_found(path: PathBuf) -> Error {
+        Error::new(
+            ErrorKind::WatchNotFound,
+            format!("watch not found: {}", path.display()),
+            Some(path),
+        )
+    }
+
+    pub(crate) fn io(message: String, path: Option<PathBuf>) -> Error {
+        Error::new(ErrorKind::Io, message, path)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn unsupported(message: &str) -> Error {
+        Error::new(ErrorKind::Unsupported, message.to_string(), None)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn closed() -> Error {
+        Error::new(
+            ErrorKind::Closed,
+            "watcher background thread is closed".to_string(),
+            None,
+        )
+    }
+
+    /// Returns the category of this error.
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    /// Returns the path associated with this error, if any.
+    pub fn path(&self) -> Option<&Path> {
+        match &self.path {
+            Some(p) => Some(p.as_path()),
+            None => None,
+        }
+    }
+
+    /// Returns the human-readable error message.
+    pub fn message(&self) -> &str {
+        self.message.as_str()
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(self.message.as_str())
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Internal event delivery trait implemented by callback closures.
+pub(crate) trait EventHandler: Send {
+    fn handle(&mut self, event: Event);
+}
+
+struct FnHandler<F> {
+    f: F,
+}
+
+impl<F: FnMut(Event) + Send + 'static> EventHandler for FnHandler<F> {
+    fn handle(&mut self, event: Event) {
+        (self.f)(event);
+    }
+}
+
+/// Internal event delivery sink shared across platform backends.
+#[allow(dead_code)]
+pub(crate) enum EventSink {
+    Channel(mpsc::Sender<Event>),
+    Callback(Box<dyn EventHandler>),
+}
+
+#[allow(dead_code)]
+impl EventSink {
+    pub(crate) fn send(&mut self, event: Event) {
+        match self {
+            EventSink::Channel(tx) => {
+                let _ = tx.send(event);
+            }
+            EventSink::Callback(handler) => handler.handle(event),
+        }
+    }
+}
+
+/// Normalizes a user-supplied path into a clean absolute `PathBuf` while
+/// preserving the user's logical path prefix (so emitted paths match the
+/// watched root without unexpected `\\?\` or `/private` rewrites).
+#[allow(dead_code)]
+pub(crate) fn normalize_path(path: &Path) -> Result<PathBuf, Error> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|e| Error::io(format!("{}", e), Some(path.to_path_buf())))?;
+        cwd.join(path)
+    };
+
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Ok(out)
+}
+
+/// Resolves a canonical path used as a secondary match key for `unwatch`,
+/// falling back to [`normalize_path`] if the path no longer exists.
+#[allow(dead_code)]
+pub(crate) fn canonical_key(path: &Path) -> PathBuf {
+    match std::fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(_) => normalize_path(path).unwrap_or_else(|_| path.to_path_buf()),
+    }
+}
+
+/// Cross-platform filesystem change watcher.
+///
+/// A `Watcher` runs a dedicated OS-native background thread that delivers
+/// [`Event`] values over an `std::sync::mpsc::Sender` or invokes a user
+/// callback.
+///
+/// Dropping a `Watcher` immediately wakes and joins the background thread,
+/// releasing all OS handles and file descriptors cleanly.
+pub struct Watcher {
+    inner: platform::Backend,
+}
+
+impl Watcher {
+    /// Creates a new watcher that forwards filesystem events to `tx`.
+    pub fn new(tx: mpsc::Sender<Event>) -> Result<Watcher, Error> {
+        let inner = platform::Backend::new(EventSink::Channel(tx))?;
+        Ok(Watcher { inner })
+    }
+
+    /// Creates a new watcher that invokes `f` on the background watcher thread
+    /// for each observed [`Event`].
+    pub fn with_callback<F: FnMut(Event) + Send + 'static>(f: F) -> Result<Watcher, Error> {
+        let inner = platform::Backend::new(EventSink::Callback(Box::new(FnHandler { f })))?;
+        Ok(Watcher { inner })
+    }
+
+    /// Starts watching `path` for filesystem changes.
+    ///
+    /// Both directories and individual files are supported. When `path` is a
+    /// directory, `mode` controls whether nested subdirectories are watched
+    /// recursively.
+    pub fn watch(&mut self, path: &Path, mode: RecursiveMode) -> Result<(), Error> {
+        self.inner.watch(path, mode)
+    }
+
+    /// Stops watching a previously watched `path`.
+    ///
+    /// Returns [`ErrorKind::WatchNotFound`] if `path` is not currently watched.
+    pub fn unwatch(&mut self, path: &Path) -> Result<(), Error> {
+        self.inner.unwatch(path)
+    }
+}

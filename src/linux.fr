@@ -1,0 +1,646 @@
+//! Linux filesystem watcher backend using `inotify` (`inotify_init1`)
+//! multiplexed with a self-pipe via `poll`.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread::{self, JoinHandle},
+};
+
+use crate::{Error, Event, EventKind, EventSink, RecursiveMode, canonical_key, normalize_path};
+
+extern "C" {
+    #[link_name = "inotify_init1"]
+    fn c_inotify_init1(flags: i32) -> i32;
+    #[link_name = "inotify_add_watch"]
+    fn c_inotify_add_watch(fd: i32, pathname: *const u8, mask: u32) -> i32;
+    #[link_name = "inotify_rm_watch"]
+    fn c_inotify_rm_watch(fd: i32, wd: i32) -> i32;
+    #[link_name = "pipe"]
+    fn c_pipe(fds: *mut i32) -> i32;
+    #[link_name = "fcntl"]
+    fn c_fcntl(fd: i32, cmd: i32, ...) -> i32;
+    #[link_name = "poll"]
+    fn c_poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+    #[link_name = "read"]
+    fn c_read(fd: i32, buf: *mut u8, count: usize) -> isize;
+    #[link_name = "write"]
+    fn c_write(fd: i32, buf: *const u8, count: usize) -> isize;
+    #[link_name = "close"]
+    fn c_close(fd: i32) -> i32;
+}
+
+const IN_NONBLOCK: i32 = 0x800;
+const IN_CLOEXEC: i32 = 0x80000;
+
+const F_SETFD: i32 = 2;
+const F_GETFL: i32 = 3;
+const F_SETFL: i32 = 4;
+const FD_CLOEXEC: i32 = 1;
+const O_NONBLOCK: i32 = 0x800;
+
+const POLLIN: i16 = 0x0001;
+
+const IN_MODIFY: u32 = 0x0000_0002;
+const IN_ATTRIB: u32 = 0x0000_0004;
+const IN_CLOSE_WRITE: u32 = 0x0000_0008;
+const IN_MOVED_FROM: u32 = 0x0000_0040;
+const IN_MOVED_TO: u32 = 0x0000_0080;
+const IN_CREATE: u32 = 0x0000_0100;
+const IN_DELETE: u32 = 0x0000_0200;
+const IN_DELETE_SELF: u32 = 0x0000_0400;
+const IN_MOVE_SELF: u32 = 0x0000_0800;
+const IN_IGNORED: u32 = 0x0000_8000;
+const IN_ISDIR: u32 = 0x4000_0000;
+
+const WATCH_MASK: u32 = IN_MODIFY
+    | IN_ATTRIB
+    | IN_CLOSE_WRITE
+    | IN_MOVED_FROM
+    | IN_MOVED_TO
+    | IN_CREATE
+    | IN_DELETE
+    | IN_DELETE_SELF
+    | IN_MOVE_SELF;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+enum Command {
+    Watch {
+        root_path: PathBuf,
+        canonical_path: PathBuf,
+        watch_dir: PathBuf,
+        target_file: Option<String>,
+        recursive: bool,
+        reply: mpsc::Sender<Result<(), Error>>,
+    },
+    Unwatch {
+        root_path: PathBuf,
+        canonical_path: PathBuf,
+        reply: mpsc::Sender<Result<(), Error>>,
+    },
+    Stop,
+}
+
+struct RootWatch {
+    root_path: PathBuf,
+    canonical_path: PathBuf,
+    target_file: Option<String>,
+    recursive: bool,
+    wds: HashSet<i32>,
+}
+
+impl RootWatch {
+    fn matches_path(&self, norm: &Path, canon: &Path) -> bool {
+        self.root_path.as_path() == norm || self.canonical_path.as_path() == canon
+    }
+
+    fn matches_name(&self, name: &str) -> bool {
+        match &self.target_file {
+            None => true,
+            Some(target) => name == target.as_str(),
+        }
+    }
+}
+
+struct State {
+    inotify_fd: i32,
+    roots: Vec<RootWatch>,
+    wd_to_dir: HashMap<i32, PathBuf>,
+    wd_refcount: HashMap<i32, usize>,
+}
+
+impl State {
+    fn new(inotify_fd: i32) -> State {
+        State {
+            inotify_fd,
+            roots: Vec::new(),
+            wd_to_dir: HashMap::new(),
+            wd_refcount: HashMap::new(),
+        }
+    }
+
+    fn add_wd(&mut self, dir: &Path) -> Result<i32, Error> {
+        let c_path = c_string_bytes(dir.to_string_lossy().as_ref());
+        let wd = unsafe { c_inotify_add_watch(self.inotify_fd, c_path.as_ptr(), WATCH_MASK) };
+        if wd < 0 {
+            return Err(Error::io(
+                format!("inotify_add_watch failed for {}", dir.display()),
+                Some(dir.to_path_buf()),
+            ));
+        }
+        self.wd_to_dir.insert(wd, dir.to_path_buf());
+        Ok(wd)
+    }
+
+    fn attach_wd(&mut self, root_wds: &mut HashSet<i32>, dir: &Path) -> Result<i32, Error> {
+        let wd = self.add_wd(dir)?;
+        if root_wds.insert(wd) {
+            let count = self.wd_refcount.get(&wd).copied().unwrap_or(0);
+            self.wd_refcount.insert(wd, count + 1);
+        }
+        Ok(wd)
+    }
+
+    fn register_tree(
+        &mut self,
+        root_wds: &mut HashSet<i32>,
+        dir: &Path,
+        recursive: bool,
+        emit_existing: bool,
+        out_events: &mut Vec<Event>,
+    ) -> Result<(), Error> {
+        let _ = self.attach_wd(root_wds, dir)?;
+        if !recursive {
+            return Ok(());
+        }
+
+        let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            let entries = match fs::read_dir(&cur) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            for entry_res in entries {
+                let entry = match entry_res {
+                    Ok(e) => e,
+                    Err(_) => continue,
+                };
+                let child = entry.path();
+                let is_dir = match entry.file_type() {
+                    Ok(ft) => ft.is_dir(),
+                    Err(_) => false,
+                };
+                if emit_existing {
+                    out_events.push(Event::new(EventKind::Create, child.clone()));
+                }
+                if is_dir && self.attach_wd(root_wds, &child).is_ok() {
+                    stack.push(child);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_root(&mut self, root: RootWatch) {
+        for wd in root.wds {
+            let count = self.wd_refcount.get(&wd).copied().unwrap_or(0);
+            if count <= 1 {
+                self.wd_refcount.remove(&wd);
+                self.wd_to_dir.remove(&wd);
+                unsafe {
+                    c_inotify_rm_watch(self.inotify_fd, wd);
+                }
+            } else {
+                self.wd_refcount.insert(wd, count - 1);
+            }
+        }
+    }
+
+    fn drop_ignored_wd(&mut self, wd: i32) {
+        self.wd_refcount.remove(&wd);
+        self.wd_to_dir.remove(&wd);
+        for root in self.roots.iter_mut() {
+            root.wds.remove(&wd);
+        }
+    }
+
+    fn find_root(&self, norm: &Path, canon: &Path) -> Option<usize> {
+        for (i, r) in self.roots.iter().enumerate() {
+            if r.matches_path(norm, canon) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn any_root_matches(&self, wd: i32, name: &str) -> bool {
+        for r in self.roots.iter() {
+            if r.wds.contains(&wd) && r.matches_name(name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn register_new_subdir(&mut self, parent_wd: i32, subdir: &Path, sink: &mut EventSink) {
+        let mut recursive_indices: Vec<usize> = Vec::new();
+        for (i, r) in self.roots.iter().enumerate() {
+            if r.recursive && r.wds.contains(&parent_wd) {
+                recursive_indices.push(i);
+            }
+        }
+        if recursive_indices.is_empty() {
+            return;
+        }
+        let mut created_events: Vec<Event> = Vec::new();
+        let mut first = true;
+        for idx in recursive_indices {
+            let mut wds = std::mem::take(&mut self.roots[idx].wds);
+            let emit = first;
+            first = false;
+            let _ = self.register_tree(&mut wds, subdir, true, emit, &mut created_events);
+            self.roots[idx].wds = wds;
+        }
+        for ev in created_events {
+            sink.send(ev);
+        }
+    }
+}
+
+pub(crate) struct Backend {
+    cmd_tx: mpsc::Sender<Command>,
+    inotify_fd: i32,
+    wake_rfd: i32,
+    wake_wfd: i32,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Backend {
+    pub(crate) fn new(sink: EventSink) -> Result<Backend, Error> {
+        let inotify_fd = unsafe { c_inotify_init1(IN_NONBLOCK | IN_CLOEXEC) };
+        if inotify_fd < 0 {
+            return Err(Error::io("inotify_init1 failed".to_string(), None));
+        }
+
+        let mut pipe_fds: [i32; 2] = [-1, -1];
+        if unsafe { c_pipe(pipe_fds.as_mut_ptr()) } != 0 {
+            unsafe { c_close(inotify_fd) };
+            return Err(Error::io("pipe failed".to_string(), None));
+        }
+        let wake_rfd = pipe_fds[0];
+        let wake_wfd = pipe_fds[1];
+        set_nonblock_cloexec(wake_rfd);
+        set_nonblock_cloexec(wake_wfd);
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
+        let handle = thread::spawn(move || {
+            watcher_loop(inotify_fd, wake_rfd, cmd_rx, sink);
+        });
+
+        Ok(Backend {
+            cmd_tx,
+            inotify_fd,
+            wake_rfd,
+            wake_wfd,
+            thread: Some(handle),
+        })
+    }
+
+    fn wake(&self) {
+        let byte: u8 = 1;
+        unsafe {
+            let _ = c_write(self.wake_wfd, &byte as *const u8, 1);
+        }
+    }
+
+    pub(crate) fn watch(&mut self, path: &Path, mode: RecursiveMode) -> Result<(), Error> {
+        let meta = fs::metadata(path).map_err(|_| Error::path_not_found(path.to_path_buf()))?;
+        let norm_path = normalize_path(path)?;
+        let canon_path = canonical_key(path);
+
+        let (watch_dir, target_file, recursive) = if meta.is_dir() {
+            (norm_path.clone(), None, mode == RecursiveMode::Recursive)
+        } else {
+            let parent = norm_path
+                .parent()
+                .ok_or_else(|| Error::path_not_found(norm_path.clone()))?
+                .to_path_buf();
+            let file_name = norm_path
+                .file_name()
+                .ok_or_else(|| Error::path_not_found(norm_path.clone()))?
+                .to_string_lossy()
+                .into_owned();
+            (parent, Some(file_name), false)
+        };
+
+        let (reply_tx, reply_rx) = mpsc::channel::<Result<(), Error>>();
+        self.cmd_tx
+            .send(Command::Watch {
+                root_path: norm_path,
+                canonical_path: canon_path,
+                watch_dir,
+                target_file,
+                recursive,
+                reply: reply_tx,
+            })
+            .map_err(|_| Error::closed())?;
+        self.wake();
+        reply_rx.recv().map_err(|_| Error::closed())?
+    }
+
+    pub(crate) fn unwatch(&mut self, path: &Path) -> Result<(), Error> {
+        let norm_path = normalize_path(path)?;
+        let canon_path = canonical_key(path);
+
+        let (reply_tx, reply_rx) = mpsc::channel::<Result<(), Error>>();
+        self.cmd_tx
+            .send(Command::Unwatch {
+                root_path: norm_path,
+                canonical_path: canon_path,
+                reply: reply_tx,
+            })
+            .map_err(|_| Error::closed())?;
+        self.wake();
+        reply_rx.recv().map_err(|_| Error::closed())?
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(Command::Stop);
+        self.wake();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        unsafe {
+            c_close(self.inotify_fd);
+            c_close(self.wake_rfd);
+            c_close(self.wake_wfd);
+        }
+    }
+}
+
+fn set_nonblock_cloexec(fd: i32) {
+    unsafe {
+        let _ = c_fcntl(fd, F_SETFD, FD_CLOEXEC);
+        let flags = c_fcntl(fd, F_GETFL);
+        if flags >= 0 {
+            let _ = c_fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        }
+    }
+}
+
+fn c_string_bytes(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() + 1);
+    out.extend_from_slice(s.as_bytes());
+    out.push(0);
+    out
+}
+
+fn drain_pipe(fd: i32) {
+    let mut buf: [u8; 64] = [0u8; 64];
+    loop {
+        let n = unsafe { c_read(fd, buf.as_mut_ptr(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+}
+
+unsafe fn read_i32_ne(ptr: *const u8, off: usize) -> i32 {
+    i32::from_ne_bytes([
+        *ptr.add(off),
+        *ptr.add(off + 1),
+        *ptr.add(off + 2),
+        *ptr.add(off + 3),
+    ])
+}
+
+unsafe fn read_u32_ne(ptr: *const u8, off: usize) -> u32 {
+    u32::from_ne_bytes([
+        *ptr.add(off),
+        *ptr.add(off + 1),
+        *ptr.add(off + 2),
+        *ptr.add(off + 3),
+    ])
+}
+
+fn watcher_loop(
+    inotify_fd: i32,
+    wake_rfd: i32,
+    cmd_rx: mpsc::Receiver<Command>,
+    mut sink: EventSink,
+) {
+    let mut state = State::new(inotify_fd);
+    let mut buf: Vec<u8> = vec![0u8; 32768];
+    let mut pfds: [PollFd; 2] = [
+        PollFd {
+            fd: wake_rfd,
+            events: POLLIN,
+            revents: 0,
+        },
+        PollFd {
+            fd: inotify_fd,
+            events: POLLIN,
+            revents: 0,
+        },
+    ];
+
+    loop {
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        let rc = unsafe { c_poll(pfds.as_mut_ptr(), 2, -1) };
+        if rc < 0 {
+            // Interrupted (e.g. EINTR) - retry loop.
+            continue;
+        }
+
+        if (pfds[0].revents & POLLIN) != 0 {
+            drain_pipe(wake_rfd);
+            let mut stopped = false;
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                match cmd {
+                    Command::Watch {
+                        root_path,
+                        canonical_path,
+                        watch_dir,
+                        target_file,
+                        recursive,
+                        reply,
+                    } => {
+                        if let Some(existing_idx) = state.find_root(&root_path, &canonical_path) {
+                            let old = state.roots.swap_remove(existing_idx);
+                            state.remove_root(old);
+                        }
+                        let mut wds: HashSet<i32> = HashSet::new();
+                        let mut ignored_events: Vec<Event> = Vec::new();
+                        match state.register_tree(
+                            &mut wds,
+                            &watch_dir,
+                            recursive,
+                            false,
+                            &mut ignored_events,
+                        ) {
+                            Ok(()) => {
+                                state.roots.push(RootWatch {
+                                    root_path,
+                                    canonical_path,
+                                    target_file,
+                                    recursive,
+                                    wds,
+                                });
+                                let _ = reply.send(Ok(()));
+                            }
+                            Err(err) => {
+                                // Roll back any partially registered wds.
+                                state.remove_root(RootWatch {
+                                    root_path,
+                                    canonical_path,
+                                    target_file,
+                                    recursive,
+                                    wds,
+                                });
+                                let _ = reply.send(Err(err));
+                            }
+                        }
+                    }
+                    Command::Unwatch {
+                        root_path,
+                        canonical_path,
+                        reply,
+                    } => match state.find_root(&root_path, &canonical_path) {
+                        Some(idx) => {
+                            let old = state.roots.swap_remove(idx);
+                            state.remove_root(old);
+                            let _ = reply.send(Ok(()));
+                        }
+                        None => {
+                            let _ = reply.send(Err(Error::watch_not_found(root_path)));
+                        }
+                    },
+                    Command::Stop => {
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+            if stopped {
+                break;
+            }
+        }
+
+        if (pfds[1].revents & POLLIN) != 0 {
+            drain_inotify(&mut state, buf.as_mut_slice(), &mut sink);
+        }
+    }
+
+    let roots = std::mem::take(&mut state.roots);
+    for root in roots {
+        state.remove_root(root);
+    }
+}
+
+fn drain_inotify(state: &mut State, buf: &mut [u8], sink: &mut EventSink) {
+    let mut pending_moves: HashMap<u32, (i32, String, PathBuf)> = HashMap::new();
+    let mut pending_move_order: Vec<u32> = Vec::new();
+
+    loop {
+        let n = unsafe { c_read(state.inotify_fd, buf.as_mut_ptr(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+        let total = n as usize;
+        let ptr = buf.as_ptr();
+        let mut offset: usize = 0;
+
+        while offset + 16 <= total {
+            let wd = unsafe { read_i32_ne(ptr, offset) };
+            let mask = unsafe { read_u32_ne(ptr, offset + 4) };
+            let cookie = unsafe { read_u32_ne(ptr, offset + 8) };
+            let name_len = unsafe { read_u32_ne(ptr, offset + 12) } as usize;
+            let next_offset = offset + 16 + name_len;
+            if next_offset > total {
+                break;
+            }
+
+            if (mask & IN_IGNORED) != 0 {
+                state.drop_ignored_wd(wd);
+                offset = next_offset;
+                continue;
+            }
+
+            let name_slice = &buf[offset + 16..offset + 16 + name_len];
+            let mut end = name_slice.len();
+            for (i, b) in name_slice.iter().enumerate() {
+                if *b == 0 {
+                    end = i;
+                    break;
+                }
+            }
+            let name = String::from_utf8_lossy(&name_slice[..end]).into_owned();
+
+            let dir_path = match state.wd_to_dir.get(&wd) {
+                Some(p) => p.clone(),
+                None => {
+                    offset = next_offset;
+                    continue;
+                }
+            };
+
+            let full_path = if name.is_empty() {
+                dir_path.clone()
+            } else {
+                dir_path.join(name.as_str())
+            };
+
+            if (mask & IN_MOVED_FROM) != 0 {
+                if cookie != 0 {
+                    if !pending_moves.contains_key(&cookie) {
+                        pending_move_order.push(cookie);
+                    }
+                    pending_moves.insert(cookie, (wd, name, full_path));
+                } else if state.any_root_matches(wd, name.as_str()) {
+                    sink.send(Event::new(EventKind::Rename, full_path));
+                }
+            } else if (mask & IN_MOVED_TO) != 0 {
+                if cookie != 0 {
+                    if let Some((from_wd, from_name, from_path)) = pending_moves.remove(&cookie) {
+                        let matched = state.any_root_matches(from_wd, from_name.as_str())
+                            || state.any_root_matches(wd, name.as_str());
+                        if matched {
+                            sink.send(Event::rename(from_path, full_path.clone()));
+                        }
+                    } else if state.any_root_matches(wd, name.as_str()) {
+                        sink.send(Event::new(EventKind::Rename, full_path.clone()));
+                    }
+                } else if state.any_root_matches(wd, name.as_str()) {
+                    sink.send(Event::new(EventKind::Rename, full_path.clone()));
+                }
+
+                if (mask & IN_ISDIR) != 0 && !name.is_empty() {
+                    state.register_new_subdir(wd, &full_path, sink);
+                }
+            } else if (mask & IN_CREATE) != 0 {
+                if state.any_root_matches(wd, name.as_str()) {
+                    sink.send(Event::new(EventKind::Create, full_path.clone()));
+                }
+                if (mask & IN_ISDIR) != 0 && !name.is_empty() {
+                    state.register_new_subdir(wd, &full_path, sink);
+                }
+            } else if (mask & (IN_DELETE | IN_DELETE_SELF)) != 0 {
+                if state.any_root_matches(wd, name.as_str()) {
+                    sink.send(Event::new(EventKind::Remove, full_path));
+                }
+            } else if (mask & IN_MOVE_SELF) != 0 {
+                if state.any_root_matches(wd, name.as_str()) {
+                    sink.send(Event::new(EventKind::Rename, full_path));
+                }
+            } else if (mask & (IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE)) != 0
+                && state.any_root_matches(wd, name.as_str())
+            {
+                sink.send(Event::new(EventKind::Modify, full_path));
+            }
+
+            offset = next_offset;
+        }
+    }
+
+    // Flush any unpaired IN_MOVED_FROM events (e.g., moved outside watched
+    // tree).
+    for cookie in pending_move_order {
+        if let Some((from_wd, from_name, from_path)) = pending_moves.remove(&cookie) {
+            if state.any_root_matches(from_wd, from_name.as_str()) {
+                sink.send(Event::new(EventKind::Rename, from_path));
+            }
+        }
+    }
+}

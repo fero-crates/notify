@@ -1,0 +1,606 @@
+//! Windows filesystem watcher backend using `ReadDirectoryChangesW` with
+//! `OVERLAPPED` I/O and `WaitForMultipleObjects` wake signaling.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread::{self, JoinHandle},
+};
+
+use crate::{Error, Event, EventKind, EventSink, RecursiveMode, canonical_key, normalize_path};
+
+#[link(name = "kernel32")]
+extern "C" {
+    fn CreateFileW(
+        lp_file_name: *const u16,
+        dw_desired_access: u32,
+        dw_share_mode: u32,
+        lp_security_attributes: *const u8,
+        dw_creation_disposition: u32,
+        dw_flags_and_attributes: u32,
+        h_template_file: usize,
+    ) -> usize;
+    fn ReadDirectoryChangesW(
+        h_directory: usize,
+        lp_buffer: *mut u8,
+        n_buffer_length: u32,
+        b_watch_subtree: i32,
+        dw_notify_filter: u32,
+        lp_bytes_returned: *mut u32,
+        lp_overlapped: *mut Overlapped,
+        lp_completion_routine: *const u8,
+    ) -> i32;
+    fn CreateEventW(
+        lp_event_attributes: *const u8,
+        b_manual_reset: i32,
+        b_initial_state: i32,
+        lp_name: *const u16,
+    ) -> usize;
+    fn SetEvent(h_event: usize) -> i32;
+    fn ResetEvent(h_event: usize) -> i32;
+    fn WaitForMultipleObjects(
+        n_count: u32,
+        lp_handles: *const usize,
+        b_wait_all: i32,
+        dw_milliseconds: u32,
+    ) -> u32;
+    fn GetOverlappedResult(
+        h_file: usize,
+        lp_overlapped: *mut Overlapped,
+        lp_number_of_bytes_transferred: *mut u32,
+        b_wait: i32,
+    ) -> i32;
+    fn CancelIoEx(h_file: usize, lp_overlapped: *mut Overlapped) -> i32;
+    fn CloseHandle(h_object: usize) -> i32;
+    fn GetLastError() -> u32;
+}
+
+const INVALID_HANDLE_VALUE: usize = !0usize;
+const FILE_LIST_DIRECTORY: u32 = 0x0001;
+const FILE_SHARE_READ: u32 = 0x0000_0001;
+const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+const OPEN_EXISTING: u32 = 3;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+
+const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0000_0001;
+const FILE_NOTIFY_CHANGE_DIR_NAME: u32 = 0x0000_0002;
+const FILE_NOTIFY_CHANGE_ATTRIBUTES: u32 = 0x0000_0004;
+const FILE_NOTIFY_CHANGE_SIZE: u32 = 0x0000_0008;
+const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x0000_0010;
+const FILE_NOTIFY_CHANGE_CREATION: u32 = 0x0000_0040;
+
+const NOTIFY_FILTER: u32 = FILE_NOTIFY_CHANGE_FILE_NAME
+    | FILE_NOTIFY_CHANGE_DIR_NAME
+    | FILE_NOTIFY_CHANGE_ATTRIBUTES
+    | FILE_NOTIFY_CHANGE_SIZE
+    | FILE_NOTIFY_CHANGE_LAST_WRITE
+    | FILE_NOTIFY_CHANGE_CREATION;
+
+const FILE_ACTION_ADDED: u32 = 1;
+const FILE_ACTION_REMOVED: u32 = 2;
+const FILE_ACTION_MODIFIED: u32 = 3;
+const FILE_ACTION_RENAMED_OLD_NAME: u32 = 4;
+const FILE_ACTION_RENAMED_NEW_NAME: u32 = 5;
+
+const WAIT_OBJECT_0: u32 = 0;
+const INFINITE: u32 = 0xFFFF_FFFF;
+const ERROR_IO_PENDING: u32 = 997;
+
+// WaitForMultipleObjects supports up to 64 handles; slot 0 is the wake event.
+const MAX_WATCHES: usize = 63;
+// 64 KiB buffer (16384 u32 words) for FILE_NOTIFY_INFORMATION records.
+const NOTIFY_BUF_WORDS: usize = 16384;
+
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    h_event: usize,
+}
+
+impl Overlapped {
+    fn new(h_event: usize) -> Overlapped {
+        Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event,
+        }
+    }
+}
+
+enum Command {
+    Watch {
+        root_path: PathBuf,
+        canonical_path: PathBuf,
+        watch_dir: PathBuf,
+        target_file: Option<String>,
+        watch_subtree: bool,
+        reply: mpsc::Sender<Result<(), Error>>,
+    },
+    Unwatch {
+        root_path: PathBuf,
+        canonical_path: PathBuf,
+        reply: mpsc::Sender<Result<(), Error>>,
+    },
+    Stop,
+}
+
+struct WatchEntry {
+    root_path: PathBuf,
+    canonical_path: PathBuf,
+    watch_dir: PathBuf,
+    target_file: Option<String>,
+    watch_subtree: bool,
+    dir_handle: usize,
+    event_handle: usize,
+    // Heap-allocated so moving WatchEntry in Vec never invalidates kernel I/O pointers.
+    overlapped: Box<Overlapped>,
+    buffer: Vec<u32>,
+    pending: bool,
+}
+
+impl WatchEntry {
+    fn open(
+        root_path: PathBuf,
+        canonical_path: PathBuf,
+        watch_dir: PathBuf,
+        target_file: Option<String>,
+        watch_subtree: bool,
+    ) -> Result<WatchEntry, Error> {
+        let dir_str = watch_dir.to_string_lossy().into_owned();
+        let wide = encode_utf16_nul(dir_str.as_str());
+        let dir_handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                0,
+            )
+        };
+        if dir_handle == INVALID_HANDLE_VALUE || dir_handle == 0 {
+            let code = unsafe { GetLastError() };
+            return Err(Error::io(
+                format!("CreateFileW failed (error {})", code),
+                Some(watch_dir),
+            ));
+        }
+
+        let event_handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event_handle == 0 {
+            let code = unsafe { GetLastError() };
+            unsafe { CloseHandle(dir_handle) };
+            return Err(Error::io(
+                format!("CreateEventW failed (error {})", code),
+                Some(watch_dir),
+            ));
+        }
+
+        let mut entry = WatchEntry {
+            root_path,
+            canonical_path,
+            watch_dir,
+            target_file,
+            watch_subtree,
+            dir_handle,
+            event_handle,
+            overlapped: Box::new(Overlapped::new(event_handle)),
+            buffer: vec![0u32; NOTIFY_BUF_WORDS],
+            pending: false,
+        };
+
+        if let Err(err) = entry.arm() {
+            entry.close();
+            return Err(err);
+        }
+        Ok(entry)
+    }
+
+    fn arm(&mut self) -> Result<(), Error> {
+        unsafe {
+            ResetEvent(self.event_handle);
+        }
+        self.overlapped.internal = 0;
+        self.overlapped.internal_high = 0;
+        self.overlapped.offset = 0;
+        self.overlapped.offset_high = 0;
+        self.overlapped.h_event = self.event_handle;
+
+        let buf_bytes = (self.buffer.len() * 4) as u32;
+        let subtree = if self.watch_subtree { 1 } else { 0 };
+        let ok = unsafe {
+            ReadDirectoryChangesW(
+                self.dir_handle,
+                self.buffer.as_mut_ptr() as *mut u8,
+                buf_bytes,
+                subtree,
+                NOTIFY_FILTER,
+                std::ptr::null_mut(),
+                &mut *self.overlapped as *mut Overlapped,
+                std::ptr::null(),
+            )
+        };
+        if ok == 0 {
+            let code = unsafe { GetLastError() };
+            if code != ERROR_IO_PENDING {
+                self.pending = false;
+                return Err(Error::io(
+                    format!("ReadDirectoryChangesW failed (error {})", code),
+                    Some(self.watch_dir.clone()),
+                ));
+            }
+        }
+        self.pending = true;
+        Ok(())
+    }
+
+    fn close(mut self) {
+        if self.pending {
+            unsafe {
+                CancelIoEx(self.dir_handle, &mut *self.overlapped as *mut Overlapped);
+                let mut transferred: u32 = 0;
+                GetOverlappedResult(
+                    self.dir_handle,
+                    &mut *self.overlapped as *mut Overlapped,
+                    &mut transferred as *mut u32,
+                    1,
+                );
+            }
+            self.pending = false;
+        }
+        unsafe {
+            CloseHandle(self.event_handle);
+            CloseHandle(self.dir_handle);
+        }
+    }
+
+    fn matches_path(&self, norm: &Path, canon: &Path) -> bool {
+        paths_eq_ci(&self.root_path, norm) || paths_eq_ci(&self.canonical_path, canon)
+    }
+
+    fn matches_rel_name(&self, rel: &str) -> bool {
+        match &self.target_file {
+            None => true,
+            Some(target) => rel.eq_ignore_ascii_case(target.as_str()),
+        }
+    }
+}
+
+pub(crate) struct Backend {
+    cmd_tx: mpsc::Sender<Command>,
+    wake_event: usize,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Backend {
+    pub(crate) fn new(sink: EventSink) -> Result<Backend, Error> {
+        let wake_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if wake_event == 0 {
+            let code = unsafe { GetLastError() };
+            return Err(Error::io(
+                format!("CreateEventW failed (error {})", code),
+                None,
+            ));
+        }
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
+        let handle = thread::spawn(move || {
+            watcher_loop(cmd_rx, wake_event, sink);
+        });
+
+        Ok(Backend {
+            cmd_tx,
+            wake_event,
+            thread: Some(handle),
+        })
+    }
+
+    pub(crate) fn watch(&mut self, path: &Path, mode: RecursiveMode) -> Result<(), Error> {
+        let meta =
+            std::fs::metadata(path).map_err(|_| Error::path_not_found(path.to_path_buf()))?;
+        let norm_path = normalize_path(path)?;
+        let canon_path = canonical_key(path);
+
+        let (watch_dir, target_file, watch_subtree) = if meta.is_dir() {
+            (norm_path.clone(), None, mode == RecursiveMode::Recursive)
+        } else {
+            let parent = norm_path
+                .parent()
+                .ok_or_else(|| Error::path_not_found(norm_path.clone()))?
+                .to_path_buf();
+            let file_name = norm_path
+                .file_name()
+                .ok_or_else(|| Error::path_not_found(norm_path.clone()))?
+                .to_string_lossy()
+                .into_owned();
+            (parent, Some(file_name), false)
+        };
+
+        let (reply_tx, reply_rx) = mpsc::channel::<Result<(), Error>>();
+        self.cmd_tx
+            .send(Command::Watch {
+                root_path: norm_path,
+                canonical_path: canon_path,
+                watch_dir,
+                target_file,
+                watch_subtree,
+                reply: reply_tx,
+            })
+            .map_err(|_| Error::closed())?;
+        unsafe {
+            SetEvent(self.wake_event);
+        }
+        reply_rx.recv().map_err(|_| Error::closed())?
+    }
+
+    pub(crate) fn unwatch(&mut self, path: &Path) -> Result<(), Error> {
+        let norm_path = normalize_path(path)?;
+        let canon_path = canonical_key(path);
+
+        let (reply_tx, reply_rx) = mpsc::channel::<Result<(), Error>>();
+        self.cmd_tx
+            .send(Command::Unwatch {
+                root_path: norm_path,
+                canonical_path: canon_path,
+                reply: reply_tx,
+            })
+            .map_err(|_| Error::closed())?;
+        unsafe {
+            SetEvent(self.wake_event);
+        }
+        reply_rx.recv().map_err(|_| Error::closed())?
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(Command::Stop);
+        unsafe {
+            SetEvent(self.wake_event);
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        unsafe {
+            CloseHandle(self.wake_event);
+        }
+    }
+}
+
+fn watcher_loop(cmd_rx: mpsc::Receiver<Command>, wake_event: usize, mut sink: EventSink) {
+    let mut watches: Vec<WatchEntry> = Vec::new();
+    let mut handles: Vec<usize> = Vec::with_capacity(MAX_WATCHES + 1);
+
+    loop {
+        handles.clear();
+        handles.push(wake_event);
+        for w in watches.iter() {
+            handles.push(w.event_handle);
+        }
+
+        let wait_res =
+            unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE) };
+
+        if wait_res == WAIT_OBJECT_0 {
+            unsafe {
+                ResetEvent(wake_event);
+            }
+            let mut stopped = false;
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                match cmd {
+                    Command::Watch {
+                        root_path,
+                        canonical_path,
+                        watch_dir,
+                        target_file,
+                        watch_subtree,
+                        reply,
+                    } => {
+                        let existing_idx = find_watch(&watches, &root_path, &canonical_path);
+                        if existing_idx.is_none() && watches.len() >= MAX_WATCHES {
+                            let _ = reply.send(Err(Error::io(
+                                format!("maximum concurrent watch limit ({}) reached", MAX_WATCHES),
+                                Some(root_path),
+                            )));
+                            continue;
+                        }
+                        match WatchEntry::open(
+                            root_path,
+                            canonical_path,
+                            watch_dir,
+                            target_file,
+                            watch_subtree,
+                        ) {
+                            Ok(entry) => {
+                                if let Some(idx) = existing_idx {
+                                    let old = std::mem::replace(&mut watches[idx], entry);
+                                    old.close();
+                                } else {
+                                    watches.push(entry);
+                                }
+                                let _ = reply.send(Ok(()));
+                            }
+                            Err(err) => {
+                                let _ = reply.send(Err(err));
+                            }
+                        }
+                    }
+                    Command::Unwatch {
+                        root_path,
+                        canonical_path,
+                        reply,
+                    } => match find_watch(&watches, &root_path, &canonical_path) {
+                        Some(idx) => {
+                            let old = watches.swap_remove(idx);
+                            old.close();
+                            let _ = reply.send(Ok(()));
+                        }
+                        None => {
+                            let _ = reply.send(Err(Error::watch_not_found(root_path)));
+                        }
+                    },
+                    Command::Stop => {
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+            if stopped {
+                break;
+            }
+        } else if wait_res > WAIT_OBJECT_0 && (wait_res - WAIT_OBJECT_0) < handles.len() as u32 {
+            let idx = (wait_res - WAIT_OBJECT_0 - 1) as usize;
+            let mut bytes_returned: u32 = 0;
+            let ok = unsafe {
+                GetOverlappedResult(
+                    watches[idx].dir_handle,
+                    &mut *watches[idx].overlapped as *mut Overlapped,
+                    &mut bytes_returned as *mut u32,
+                    0,
+                )
+            };
+            watches[idx].pending = false;
+
+            if ok != 0 && bytes_returned > 0 {
+                dispatch_notifications(&watches[idx], bytes_returned as usize, &mut sink);
+            }
+
+            if watches[idx].arm().is_err() {
+                // Watched directory was likely removed or invalidated.
+                let dead = watches.swap_remove(idx);
+                dead.close();
+            }
+        } else {
+            // WAIT_FAILED or unexpected wait result; exit cleanly if channel is
+            // closed.
+            break;
+        }
+    }
+
+    for entry in watches {
+        entry.close();
+    }
+}
+
+fn find_watch(watches: &[WatchEntry], norm: &Path, canon: &Path) -> Option<usize> {
+    for (i, w) in watches.iter().enumerate() {
+        if w.matches_path(norm, canon) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn paths_eq_ci(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(b.to_string_lossy().as_ref())
+}
+
+fn encode_utf16_nul(s: &str) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::with_capacity(s.len() + 1);
+    for c in s.chars() {
+        let code = c as u32;
+        if code <= 0xFFFF {
+            out.push(code as u16);
+        } else {
+            let u = code - 0x10000;
+            out.push((0xD800 + (u >> 10)) as u16);
+            out.push((0xDC00 + (u & 0x3FF)) as u16);
+        }
+    }
+    out.push(0);
+    out
+}
+
+unsafe fn read_u32_le(ptr: *const u8, off: usize) -> u32 {
+    let b0 = *ptr.add(off) as u32;
+    let b1 = *ptr.add(off + 1) as u32;
+    let b2 = *ptr.add(off + 2) as u32;
+    let b3 = *ptr.add(off + 3) as u32;
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+unsafe fn read_u16_le(ptr: *const u8, off: usize) -> u16 {
+    let b0 = *ptr.add(off) as u16;
+    let b1 = *ptr.add(off + 1) as u16;
+    b0 | (b1 << 8)
+}
+
+fn dispatch_notifications(entry: &WatchEntry, bytes_returned: usize, sink: &mut EventSink) {
+    let max_bytes = bytes_returned.min(entry.buffer.len() * 4);
+    let ptr = entry.buffer.as_ptr() as *const u8;
+    let mut offset: usize = 0;
+    let mut pending_rename_from: Option<(String, PathBuf)> = None;
+
+    while offset + 12 <= max_bytes {
+        let next_offset = unsafe { read_u32_le(ptr, offset) } as usize;
+        let action = unsafe { read_u32_le(ptr, offset + 4) };
+        let name_bytes = unsafe { read_u32_le(ptr, offset + 8) } as usize;
+
+        if offset + 12 + name_bytes > max_bytes {
+            break;
+        }
+
+        let u16_count = name_bytes / 2;
+        let mut units: Vec<u16> = Vec::with_capacity(u16_count);
+        for i in 0..u16_count {
+            units.push(unsafe { read_u16_le(ptr, offset + 12 + i * 2) });
+        }
+        let rel_name = String::from_utf16_lossy(units.as_slice());
+        let full_path = entry.watch_dir.join(rel_name.as_str());
+
+        if action == FILE_ACTION_RENAMED_OLD_NAME {
+            if let Some((old_rel, old_path)) = pending_rename_from.take() {
+                if entry.matches_rel_name(old_rel.as_str()) {
+                    sink.send(Event::new(EventKind::Rename, old_path));
+                }
+            }
+            pending_rename_from = Some((rel_name, full_path));
+        } else if action == FILE_ACTION_RENAMED_NEW_NAME {
+            if let Some((old_rel, old_path)) = pending_rename_from.take() {
+                if entry.matches_rel_name(old_rel.as_str())
+                    || entry.matches_rel_name(rel_name.as_str())
+                {
+                    sink.send(Event::rename(old_path, full_path));
+                }
+            } else if entry.matches_rel_name(rel_name.as_str()) {
+                sink.send(Event::new(EventKind::Rename, full_path));
+            }
+        } else {
+            if let Some((old_rel, old_path)) = pending_rename_from.take() {
+                if entry.matches_rel_name(old_rel.as_str()) {
+                    sink.send(Event::new(EventKind::Rename, old_path));
+                }
+            }
+
+            if entry.matches_rel_name(rel_name.as_str()) {
+                let kind = match action {
+                    FILE_ACTION_ADDED => EventKind::Create,
+                    FILE_ACTION_REMOVED => EventKind::Remove,
+                    FILE_ACTION_MODIFIED => EventKind::Modify,
+                    _ => EventKind::Other,
+                };
+                sink.send(Event::new(kind, full_path));
+            }
+        }
+
+        if next_offset == 0 {
+            break;
+        }
+        offset += next_offset;
+    }
+
+    if let Some((old_rel, old_path)) = pending_rename_from.take() {
+        if entry.matches_rel_name(old_rel.as_str()) {
+            sink.send(Event::new(EventKind::Rename, old_path));
+        }
+    }
+}
