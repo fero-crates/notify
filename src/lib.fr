@@ -4,12 +4,11 @@
 //! `notify` watches directories (recursively or non-recursively) and individual
 //! files using each operating system's native notification mechanism:
 //!
-//! - **Windows**: `ReadDirectoryChangesW` with `OVERLAPPED` I/O and
-//!   `WaitForMultipleObjects` wake signaling.
-//! - **Linux**: `inotify` (`inotify_init1`) multiplexed with a self-pipe via
-//!   `poll`.
-//! - **macOS**: `kqueue` (`EVFILT_VNODE`) multiplexed with a self-pipe via
-//!   `EVFILT_READ` and recursive directory tracking.
+//! - **Windows**: `ReadDirectoryChangesW` with `OVERLAPPED` I/O and `WaitForMultipleObjects` wake
+//!   signaling.
+//! - **Linux**: `inotify` (`inotify_init1`) multiplexed with a self-pipe via `poll`.
+//! - **macOS**: `kqueue` (`EVFILT_VNODE`) multiplexed with a self-pipe via `EVFILT_READ` and
+//!   recursive directory tracking.
 //! - **JS / Wasm**: stub returning [`ErrorKind::Unsupported`].
 //!
 //! Dropping a [`Watcher`] or [`Debouncer`] cleanly signals its background
@@ -49,6 +48,8 @@
 //!     vec![Event::new(EventKind::Create, p)]
 //! );
 //! ```
+
+#![deny(missing_docs)]
 
 mod debounce;
 

@@ -180,8 +180,8 @@ fn apply_paired_rename(slots: &mut Vec<Slot>, from: PathBuf, to: PathBuf) {
 /// - Repeated `Modify` events on the same path collapse to a single `Modify`.
 /// - `Modify` + `Remove` on the same path collapses to `Remove`.
 /// - `Remove` + `Create` on the same path collapses to `Modify`.
-/// - Paired `Rename(a -> b)` followed by `Rename(b -> c)` chains into `Rename(a
-///   -> c)` (and `a -> b -> a` cancels out).
+/// - Paired `Rename(a -> b)` followed by `Rename(b -> c)` chains into `Rename(a -> c)` (and `a -> b
+///   -> a` cancels out).
 /// - `Create(a)` followed by paired `Rename(a -> b)` collapses to `Create(b)`.
 /// - Paired `Rename(a -> b)` followed by `Remove(b)` collapses to `Remove(a)`.
 ///

@@ -126,8 +126,7 @@ fn watch_create_modify_rename_remove() {
     // Rename
     fs::rename(&file_a, &file_b).expect("rename file");
     let renamed = wait_for_event(&rx, Duration::from_secs(3), |ev| {
-        ev.kind == EventKind::Rename
-            && (event_has_path(ev, &file_a) || event_has_path(ev, &file_b))
+        ev.kind == EventKind::Rename && (event_has_path(ev, &file_a) || event_has_path(ev, &file_b))
     });
     assert!(
         renamed.is_some(),
@@ -328,8 +327,7 @@ fn debouncer_coalesces_rapid_writes() {
     fs::write(&file, "seed").expect("seed file");
 
     let (tx, rx) = mpsc::channel();
-    let mut debouncer =
-        Debouncer::new(Duration::from_millis(150), tx).expect("create debouncer");
+    let mut debouncer = Debouncer::new(Duration::from_millis(150), tx).expect("create debouncer");
     debouncer
         .watch(dir.path(), RecursiveMode::NonRecursive)
         .expect("watch dir");
@@ -347,10 +345,7 @@ fn debouncer_coalesces_rapid_writes() {
         let rem = deadline.duration_since(Instant::now());
         match rx.recv_timeout(rem) {
             Ok(batch) => {
-                let hits = batch
-                    .iter()
-                    .filter(|ev| event_has_path(ev, &file))
-                    .count();
+                let hits = batch.iter().filter(|ev| event_has_path(ev, &file)).count();
                 if hits > 0 {
                     matching_batch = Some(batch);
                     break;

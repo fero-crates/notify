@@ -175,10 +175,7 @@ impl State {
                     Err(_) => continue,
                 };
                 let child = entry.path();
-                let is_dir = match entry.file_type() {
-                    Ok(ft) => ft.is_dir(),
-                    Err(_) => false,
-                };
+                let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
                 if emit_existing {
                     out_events.push(Event::new(EventKind::Create, child.clone()));
                 }

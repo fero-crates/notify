@@ -252,10 +252,7 @@ impl State {
         let mut subdirs: Vec<PathBuf> = Vec::new();
         for (name, is_dir) in snapshot {
             let child = dir.join(name.as_str());
-            let matches = match target_file {
-                None => true,
-                Some(t) => name.as_str() == t,
-            };
+            let matches = target_file.map_or(true, |t| name.as_str() == t);
             if emit_existing && matches {
                 out_events.push(Event::new(EventKind::Create, child.clone()));
             }
@@ -501,10 +498,7 @@ fn read_dir_snapshot(dir: &Path) -> HashMap<String, bool> {
             Err(_) => continue,
         };
         let name = entry.file_name().to_string_lossy().into_owned();
-        let is_dir = match entry.file_type() {
-            Ok(ft) => ft.is_dir(),
-            Err(_) => false,
-        };
+        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
         map.insert(name, is_dir);
     }
     map
