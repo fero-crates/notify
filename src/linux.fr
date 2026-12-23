@@ -165,14 +165,12 @@ impl State {
 
         let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
         while let Some(cur) = stack.pop() {
-            let entries = match fs::read_dir(&cur) {
-                Ok(e) => e,
-                Err(_) => continue,
+            let Ok(entries) = fs::read_dir(&cur) else {
+                continue;
             };
             for entry_res in entries {
-                let entry = match entry_res {
-                    Ok(e) => e,
-                    Err(_) => continue,
+                let Ok(entry) = entry_res else {
+                    continue;
                 };
                 let child = entry.path();
                 let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());

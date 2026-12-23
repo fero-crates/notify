@@ -256,7 +256,11 @@ impl Debouncer {
     }
 
     /// Starts watching `path` with the given [`RecursiveMode`].
-    pub fn watch(&mut self, path: &std::path::Path, mode: RecursiveMode) -> Result<(), Error> {
+    pub fn watch<P: AsRef<std::path::Path>>(
+        &mut self,
+        path: P,
+        mode: RecursiveMode,
+    ) -> Result<(), Error> {
         match &mut self.watcher {
             Some(w) => w.watch(path, mode),
             None => Err(Error::closed()),
@@ -264,7 +268,7 @@ impl Debouncer {
     }
 
     /// Stops watching a previously watched `path`.
-    pub fn unwatch(&mut self, path: &std::path::Path) -> Result<(), Error> {
+    pub fn unwatch<P: AsRef<std::path::Path>>(&mut self, path: P) -> Result<(), Error> {
         match &mut self.watcher {
             Some(w) => w.unwatch(path),
             None => Err(Error::closed()),

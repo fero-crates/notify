@@ -330,14 +330,14 @@ impl Watcher {
     /// Both directories and individual files are supported. When `path` is a
     /// directory, `mode` controls whether nested subdirectories are watched
     /// recursively.
-    pub fn watch(&mut self, path: &Path, mode: RecursiveMode) -> Result<(), Error> {
-        self.inner.watch(path, mode)
+    pub fn watch<P: AsRef<Path>>(&mut self, path: P, mode: RecursiveMode) -> Result<(), Error> {
+        self.inner.watch(path.as_ref(), mode)
     }
 
     /// Stops watching a previously watched `path`.
     ///
     /// Returns [`ErrorKind::WatchNotFound`] if `path` is not currently watched.
-    pub fn unwatch(&mut self, path: &Path) -> Result<(), Error> {
-        self.inner.unwatch(path)
+    pub fn unwatch<P: AsRef<Path>>(&mut self, path: P) -> Result<(), Error> {
+        self.inner.unwatch(path.as_ref())
     }
 }
