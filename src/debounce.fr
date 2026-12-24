@@ -171,65 +171,12 @@ fn apply_paired_rename(slots: &mut Vec<Slot>, from: PathBuf, to: PathBuf) {
     slots.push(Slot::Rename { from, to });
 }
 
-/// Coalesces a burst of raw filesystem [`Event`]s into a minimal, deduplicated
-/// sequence while preserving chronological order of affected paths.
-///
-/// Coalescing rules within a batch:
-/// - `Create` + `Modify` on the same path collapses to `Create`.
-/// - `Create` + `Remove` on the same path cancels out and is dropped.
-/// - Repeated `Modify` events on the same path collapse to a single `Modify`.
-/// - `Modify` + `Remove` on the same path collapses to `Remove`.
-/// - `Remove` + `Create` on the same path collapses to `Modify`.
-/// - Paired `Rename(a -> b)` followed by `Rename(b -> c)` chains into `Rename(a -> c)` (and `a -> b
-///   -> a` cancels out).
-/// - `Create(a)` followed by paired `Rename(a -> b)` collapses to `Create(b)`.
-/// - Paired `Rename(a -> b)` followed by `Remove(b)` collapses to `Remove(a)`.
-///
-/// # Examples
-///
-/// ```
-/// use std::path::PathBuf;
-///
-/// use notify::{Event, EventKind, coalesce_events};
-///
-/// let path = PathBuf::from("notes.md");
-/// let burst = vec![
-///     Event::new(EventKind::Modify, path.clone()),
-///     Event::new(EventKind::Modify, path.clone()),
-///     Event::new(EventKind::Modify, path.clone()),
-/// ];
-/// assert_eq!(
-///     coalesce_events(&burst),
-///     vec![Event::new(EventKind::Modify, path)]
-/// );
-/// ```
-pub fn coalesce_events(events: &[Event]) -> Vec<Event> {
-    let mut slots: Vec<Slot> = Vec::new();
-
-    for ev in events.iter() {
-        if ev.kind == EventKind::Rename && ev.paths.len() >= 2 {
-            apply_paired_rename(&mut slots, ev.paths[0].clone(), ev.paths[1].clone());
-        } else if let Some(path) = ev.paths.first() {
-            apply_single(&mut slots, path.clone(), ev.kind);
-        }
-    }
-
-    let mut out = Vec::with_capacity(slots.len());
-    for slot in slots {
-        match slot {
-            Slot::Single { path, kind } => out.push(Event::new(kind, path)),
-            Slot::Rename { from, to } => out.push(Event::rename(from, to)),
-        }
-    }
-    out
-}
-
 /// Filesystem watcher that debounces and coalesces bursts of events into
 /// deduplicated `Vec<Event>` batches.
 ///
 /// Events arriving within `delay` of the previous event are buffered together
-/// and flushed via [`coalesce_events`] once the filesystem has been quiet for
-/// `delay`.
+/// and flushed via [`Debouncer::coalesce_events`] once the filesystem has been
+/// quiet for `delay`.
 ///
 /// Dropping a `Debouncer` stops its underlying [`Watcher`], flushes any
 /// remaining pending events, and joins the debouncer thread cleanly.
@@ -253,6 +200,59 @@ impl Debouncer {
             watcher: Some(watcher),
             thread: Some(handle),
         })
+    }
+
+    /// Coalesces a burst of raw filesystem [`Event`]s into a minimal, deduplicated
+    /// sequence while preserving chronological order of affected paths.
+    ///
+    /// Coalescing rules within a batch:
+    /// - `Create` + `Modify` on the same path collapses to `Create`.
+    /// - `Create` + `Remove` on the same path cancels out and is dropped.
+    /// - Repeated `Modify` events on the same path collapse to a single `Modify`.
+    /// - `Modify` + `Remove` on the same path collapses to `Remove`.
+    /// - `Remove` + `Create` on the same path collapses to `Modify`.
+    /// - Paired `Rename(a -> b)` followed by `Rename(b -> c)` chains into `Rename(a -> c)` (and `a
+    ///   -> b -> a` cancels out).
+    /// - `Create(a)` followed by paired `Rename(a -> b)` collapses to `Create(b)`.
+    /// - Paired `Rename(a -> b)` followed by `Remove(b)` collapses to `Remove(a)`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::PathBuf;
+    ///
+    /// use notify::{Debouncer, Event, EventKind};
+    ///
+    /// let path = PathBuf::from("notes.md");
+    /// let burst = vec![
+    ///     Event::new(EventKind::Modify, path.clone()),
+    ///     Event::new(EventKind::Modify, path.clone()),
+    ///     Event::new(EventKind::Modify, path.clone()),
+    /// ];
+    /// assert_eq!(
+    ///     Debouncer::coalesce_events(&burst),
+    ///     vec![Event::new(EventKind::Modify, path)]
+    /// );
+    /// ```
+    pub fn coalesce_events(events: &[Event]) -> Vec<Event> {
+        let mut slots: Vec<Slot> = Vec::new();
+
+        for ev in events.iter() {
+            if ev.kind == EventKind::Rename && ev.paths.len() >= 2 {
+                apply_paired_rename(&mut slots, ev.paths[0].clone(), ev.paths[1].clone());
+            } else if let Some(path) = ev.paths.first() {
+                apply_single(&mut slots, path.clone(), ev.kind);
+            }
+        }
+
+        let mut out = Vec::with_capacity(slots.len());
+        for slot in slots {
+            match slot {
+                Slot::Single { path, kind } => out.push(Event::new(kind, path)),
+                Slot::Rename { from, to } => out.push(Event::rename(from, to)),
+            }
+        }
+        out
     }
 
     /// Starts watching `path` with the given [`RecursiveMode`].
@@ -291,7 +291,7 @@ fn flush_pending(pending: &mut Vec<Event>, tx: &mpsc::Sender<Vec<Event>>) -> boo
     if pending.is_empty() {
         return true;
     }
-    let batch = coalesce_events(pending.as_slice());
+    let batch = Debouncer::coalesce_events(pending.as_slice());
     pending.clear();
     if batch.is_empty() {
         return true;
@@ -362,7 +362,7 @@ mod tests {
             Event::new(EventKind::Modify, p.clone()),
         ];
         assert_eq!(
-            coalesce_events(&events),
+            Debouncer::coalesce_events(&events),
             vec![Event::new(EventKind::Create, p)]
         );
     }
@@ -375,7 +375,7 @@ mod tests {
             Event::new(EventKind::Modify, p.clone()),
             Event::new(EventKind::Remove, p),
         ];
-        assert!(coalesce_events(&events).is_empty());
+        assert!(Debouncer::coalesce_events(&events).is_empty());
     }
 
     #[test]
@@ -387,7 +387,7 @@ mod tests {
             Event::new(EventKind::Modify, p.clone()),
         ];
         assert_eq!(
-            coalesce_events(&events),
+            Debouncer::coalesce_events(&events),
             vec![Event::new(EventKind::Modify, p)]
         );
     }
@@ -400,7 +400,7 @@ mod tests {
             Event::new(EventKind::Remove, p.clone()),
         ];
         assert_eq!(
-            coalesce_events(&events),
+            Debouncer::coalesce_events(&events),
             vec![Event::new(EventKind::Remove, p)]
         );
     }
@@ -413,7 +413,7 @@ mod tests {
             Event::new(EventKind::Create, p.clone()),
         ];
         assert_eq!(
-            coalesce_events(&events),
+            Debouncer::coalesce_events(&events),
             vec![Event::new(EventKind::Modify, p)]
         );
     }
@@ -425,7 +425,7 @@ mod tests {
         let c = PathBuf::from("/tmp/c.txt");
 
         assert_eq!(
-            coalesce_events(&[Event::rename(a.clone(), b.clone())]),
+            Debouncer::coalesce_events(&[Event::rename(a.clone(), b.clone())]),
             vec![Event::rename(a.clone(), b.clone())]
         );
 
@@ -434,12 +434,12 @@ mod tests {
             Event::rename(b.clone(), c.clone()),
         ];
         assert_eq!(
-            coalesce_events(&chained),
+            Debouncer::coalesce_events(&chained),
             vec![Event::rename(a.clone(), c)]
         );
 
         let roundtrip = vec![Event::rename(a.clone(), b.clone()), Event::rename(b, a)];
-        assert!(coalesce_events(&roundtrip).is_empty());
+        assert!(Debouncer::coalesce_events(&roundtrip).is_empty());
     }
 
     #[test]
@@ -451,7 +451,7 @@ mod tests {
             Event::rename(a, b.clone()),
         ];
         assert_eq!(
-            coalesce_events(&events),
+            Debouncer::coalesce_events(&events),
             vec![Event::new(EventKind::Create, b)]
         );
     }
@@ -465,7 +465,7 @@ mod tests {
             Event::new(EventKind::Remove, b),
         ];
         assert_eq!(
-            coalesce_events(&events),
+            Debouncer::coalesce_events(&events),
             vec![Event::new(EventKind::Remove, a)]
         );
     }
@@ -484,7 +484,7 @@ mod tests {
             Event::new(EventKind::Remove, p3),
         ];
         assert_eq!(
-            coalesce_events(&events),
+            Debouncer::coalesce_events(&events),
             vec![
                 Event::new(EventKind::Create, p1),
                 Event::new(EventKind::Modify, p2),

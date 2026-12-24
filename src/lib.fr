@@ -16,14 +16,16 @@
 //!
 //! # Quick Start
 //!
-//! ```ignore
-//! use std::path::Path;
-//! use std::sync::mpsc;
+//! ```no_run
+//! use std::{path::Path, sync::mpsc};
+//!
 //! use notify::{RecursiveMode, Watcher};
 //!
 //! let (tx, rx) = mpsc::channel();
 //! let mut watcher = Watcher::new(tx).expect("create watcher");
-//! watcher.watch(Path::new("."), RecursiveMode::Recursive).expect("watch");
+//! watcher
+//!     .watch(Path::new("."), RecursiveMode::Recursive)
+//!     .expect("watch");
 //!
 //! while let Ok(event) = rx.recv() {
 //!     println!("{:?}: {:?}", event.kind, event.paths);
@@ -31,12 +33,12 @@
 //! ```
 //!
 //! For bursty editor saves or build tools, wrap watching in [`Debouncer`] (or
-//! call [`coalesce_events`] directly):
+//! call [`Debouncer::coalesce_events`] directly):
 //!
 //! ```
 //! use std::path::PathBuf;
 //!
-//! use notify::{Event, EventKind, coalesce_events};
+//! use notify::{Debouncer, Event, EventKind};
 //!
 //! let p = PathBuf::from("main.fr");
 //! let events = vec![
@@ -44,7 +46,7 @@
 //!     Event::new(EventKind::Modify, p.clone()),
 //! ];
 //! assert_eq!(
-//!     coalesce_events(&events),
+//!     Debouncer::coalesce_events(&events),
 //!     vec![Event::new(EventKind::Create, p)]
 //! );
 //! ```
@@ -72,11 +74,11 @@ use linux as platform;
 mod fallback;
 use std::{
     fmt,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::mpsc,
 };
 
-pub use debounce::{Debouncer, coalesce_events};
+pub use debounce::Debouncer;
 #[cfg(target_os = "js")]
 use fallback as platform;
 
@@ -188,12 +190,11 @@ impl Error {
         Error::new(ErrorKind::Io, message, path)
     }
 
-    #[allow(dead_code)]
+    #[cfg(target_os = "js")]
     pub(crate) fn unsupported(message: &str) -> Error {
         Error::new(ErrorKind::Unsupported, message.to_string(), None)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn closed() -> Error {
         Error::new(
             ErrorKind::Closed,
@@ -245,13 +246,12 @@ impl<F: FnMut(Event) + Send + 'static> EventHandler for FnHandler<F> {
 }
 
 /// Internal event delivery sink shared across platform backends.
-#[allow(dead_code)]
 pub(crate) enum EventSink {
     Channel(mpsc::Sender<Event>),
     Callback(Box<dyn EventHandler>),
 }
 
-#[allow(dead_code)]
+#[cfg(not(target_os = "js"))]
 impl EventSink {
     pub(crate) fn send(&mut self, event: Event) {
         match self {
@@ -266,8 +266,10 @@ impl EventSink {
 /// Normalizes a user-supplied path into a clean absolute `PathBuf` while
 /// preserving the user's logical path prefix (so emitted paths match the
 /// watched root without unexpected `\\?\` or `/private` rewrites).
-#[allow(dead_code)]
+#[cfg(not(target_os = "js"))]
 pub(crate) fn normalize_path(path: &Path) -> Result<PathBuf, Error> {
+    use std::path::Component;
+
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -291,7 +293,7 @@ pub(crate) fn normalize_path(path: &Path) -> Result<PathBuf, Error> {
 
 /// Resolves a canonical path used as a secondary match key for `unwatch`,
 /// falling back to [`normalize_path`] if the path no longer exists.
-#[allow(dead_code)]
+#[cfg(not(target_os = "js"))]
 pub(crate) fn canonical_key(path: &Path) -> PathBuf {
     match std::fs::canonicalize(path) {
         Ok(p) => p,

@@ -488,14 +488,12 @@ fn drain_pipe(fd: i32) {
 
 fn read_dir_snapshot(dir: &Path) -> HashMap<String, bool> {
     let mut map: HashMap<String, bool> = HashMap::new();
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return map,
+    let Ok(entries) = fs::read_dir(dir) else {
+        return map;
     };
     for entry_res in entries {
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(_) => continue,
+        let Ok(entry) = entry_res else {
+            continue;
         };
         let name = entry.file_name().to_string_lossy().into_owned();
         let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
@@ -652,9 +650,8 @@ fn handle_dir_event(state: &mut State, fd: i32, fflags: u32, sink: &mut EventSin
         return;
     }
 
-    let root_idx = match state.find_root_by_id(root_id) {
-        Some(i) => i,
-        None => return,
+    let Some(root_idx) = state.find_root_by_id(root_id) else {
+        return;
     };
     let recursive = state.roots[root_idx].recursive;
     let target_file = state.roots[root_idx].target_file.clone();
