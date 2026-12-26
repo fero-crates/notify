@@ -539,17 +539,21 @@ fn encode_utf16_nul(s: &str) -> Vec<u16> {
 }
 
 unsafe fn read_u32_le(ptr: *const u8, off: usize) -> u32 {
-    let b0 = *ptr.add(off) as u32;
-    let b1 = *ptr.add(off + 1) as u32;
-    let b2 = *ptr.add(off + 2) as u32;
-    let b3 = *ptr.add(off + 3) as u32;
-    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    unsafe {
+        let b0 = *ptr.add(off) as u32;
+        let b1 = *ptr.add(off + 1) as u32;
+        let b2 = *ptr.add(off + 2) as u32;
+        let b3 = *ptr.add(off + 3) as u32;
+        b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    }
 }
 
 unsafe fn read_u16_le(ptr: *const u8, off: usize) -> u16 {
-    let b0 = *ptr.add(off) as u16;
-    let b1 = *ptr.add(off + 1) as u16;
-    b0 | (b1 << 8)
+    unsafe {
+        let b0 = *ptr.add(off) as u16;
+        let b1 = *ptr.add(off + 1) as u16;
+        b0 | (b1 << 8)
+    }
 }
 
 fn dispatch_notifications(entry: &WatchEntry, bytes_returned: usize, sink: &mut EventSink) {
@@ -563,7 +567,13 @@ fn dispatch_notifications(entry: &WatchEntry, bytes_returned: usize, sink: &mut 
         let action = unsafe { read_u32_le(ptr, offset + 4) };
         let name_bytes = unsafe { read_u32_le(ptr, offset + 8) } as usize;
 
-        if offset + 12 + name_bytes > max_bytes {
+        let Some(name_end) = offset
+            .checked_add(12)
+            .and_then(|v| v.checked_add(name_bytes))
+        else {
+            break;
+        };
+        if name_end > max_bytes {
             break;
         }
 

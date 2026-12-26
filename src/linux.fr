@@ -417,21 +417,25 @@ fn drain_pipe(fd: i32) {
 }
 
 unsafe fn read_i32_ne(ptr: *const u8, off: usize) -> i32 {
-    i32::from_ne_bytes([
-        *ptr.add(off),
-        *ptr.add(off + 1),
-        *ptr.add(off + 2),
-        *ptr.add(off + 3),
-    ])
+    unsafe {
+        i32::from_ne_bytes([
+            *ptr.add(off),
+            *ptr.add(off + 1),
+            *ptr.add(off + 2),
+            *ptr.add(off + 3),
+        ])
+    }
 }
 
 unsafe fn read_u32_ne(ptr: *const u8, off: usize) -> u32 {
-    u32::from_ne_bytes([
-        *ptr.add(off),
-        *ptr.add(off + 1),
-        *ptr.add(off + 2),
-        *ptr.add(off + 3),
-    ])
+    unsafe {
+        u32::from_ne_bytes([
+            *ptr.add(off),
+            *ptr.add(off + 1),
+            *ptr.add(off + 2),
+            *ptr.add(off + 3),
+        ])
+    }
 }
 
 fn watcher_loop(
@@ -569,7 +573,10 @@ fn drain_inotify(state: &mut State, buf: &mut [u8], sink: &mut EventSink) {
             let mask = unsafe { read_u32_ne(ptr, offset + 4) };
             let cookie = unsafe { read_u32_ne(ptr, offset + 8) };
             let name_len = unsafe { read_u32_ne(ptr, offset + 12) } as usize;
-            let next_offset = offset + 16 + name_len;
+            let Some(next_offset) = offset.checked_add(16).and_then(|v| v.checked_add(name_len))
+            else {
+                break;
+            };
             if next_offset > total {
                 break;
             }
@@ -588,7 +595,7 @@ fn drain_inotify(state: &mut State, buf: &mut [u8], sink: &mut EventSink) {
                 continue;
             }
 
-            let name_slice = &buf[offset + 16..offset + 16 + name_len];
+            let name_slice = &buf[offset + 16..next_offset];
             let mut end = name_slice.len();
             for (i, b) in name_slice.iter().enumerate() {
                 if *b == 0 {
