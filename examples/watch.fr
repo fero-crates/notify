@@ -1,0 +1,30 @@
+//! Watches a directory recursively and prints filesystem events as they arrive.
+//!
+//! Run with:
+//! ```sh
+//! fero run --example watch -- .
+//! ```
+
+use std::{env, path::PathBuf, sync::mpsc};
+
+use notify::{RecursiveMode, Watcher};
+
+fn main() {
+    let target = env::args()
+        .nth(1)
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = Watcher::new(tx).expect("failed to create watcher");
+    watcher
+        .watch(&target, RecursiveMode::Recursive)
+        .expect("failed to watch path");
+
+    println!(
+        "Watching {} recursively (press Ctrl-C to stop)...",
+        target.display()
+    );
+    while let Ok(event) = rx.recv() {
+        println!("{:?}: {:?}", event.kind, event.paths);
+    }
+}

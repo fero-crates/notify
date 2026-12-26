@@ -378,12 +378,21 @@ impl Drop for Backend {
 fn watcher_loop(cmd_rx: mpsc::Receiver<Command>, wake_event: usize, mut sink: EventSink) {
     let mut watches: Vec<WatchEntry> = Vec::new();
     let mut handles: Vec<usize> = Vec::with_capacity(MAX_WATCHES + 1);
+    let mut next_start: usize = 0;
 
     loop {
+        let count = watches.len();
+        if count > 0 {
+            next_start %= count;
+        } else {
+            next_start = 0;
+        }
+
         handles.clear();
         handles.push(wake_event);
-        for w in watches.iter() {
-            handles.push(w.event_handle);
+        for offset in 0..count {
+            let idx = (next_start + offset) % count;
+            handles.push(watches[idx].event_handle);
         }
 
         let wait_res =
@@ -457,7 +466,10 @@ fn watcher_loop(cmd_rx: mpsc::Receiver<Command>, wake_event: usize, mut sink: Ev
                 break;
             }
         } else if wait_res > WAIT_OBJECT_0 && (wait_res - WAIT_OBJECT_0) < handles.len() as u32 {
-            let idx = (wait_res - WAIT_OBJECT_0 - 1) as usize;
+            let rel_idx = (wait_res - WAIT_OBJECT_0 - 1) as usize;
+            let idx = (next_start + rel_idx) % count;
+            next_start = (idx + 1) % count;
+
             let mut bytes_returned: u32 = 0;
             let ok = unsafe {
                 GetOverlappedResult(
@@ -469,8 +481,14 @@ fn watcher_loop(cmd_rx: mpsc::Receiver<Command>, wake_event: usize, mut sink: Ev
             };
             watches[idx].pending = false;
 
-            if ok != 0 && bytes_returned > 0 {
-                dispatch_notifications(&watches[idx], bytes_returned as usize, &mut sink);
+            if ok != 0 {
+                if bytes_returned > 0 {
+                    dispatch_notifications(&watches[idx], bytes_returned as usize, &mut sink);
+                } else {
+                    // ReadDirectoryChangesW returns 0 bytes transferred when the
+                    // kernel notification buffer overflowed.
+                    sink.send(Event::new(EventKind::Other, watches[idx].root_path.clone()));
+                }
             }
 
             if watches[idx].arm().is_err() {

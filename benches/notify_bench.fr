@@ -1,0 +1,48 @@
+use std::{
+    bench::{Bencher, black_box},
+    path::PathBuf,
+};
+
+use notify::{Debouncer, Event, EventKind};
+
+fn make_burst(total_events: usize, distinct_paths: usize) -> Vec<Event> {
+    let mut events = Vec::with_capacity(total_events);
+    for i in 0..total_events {
+        let p = PathBuf::from(format!("/repo/src/mod_{}/file_{}.fr", i % 16, i % distinct_paths));
+        match i % 7 {
+            0 => events.push(Event::new(EventKind::Create, p)),
+            1 | 2 | 3 => events.push(Event::new(EventKind::Modify, p)),
+            4 => events.push(Event::new(EventKind::Remove, p)),
+            5 => {
+                let dst = PathBuf::from(
+                    format!(
+                    "/repo/src/mod_{}/file_{}_renamed.fr",
+                    i % 16,
+                    i % distinct_paths
+                ),
+                );
+                events.push(Event::rename(p, dst));
+            }
+            _ => events.push(Event::new(EventKind::Modify, p)),
+        }
+    }
+    events
+}
+
+#[bench]
+fn coalesce_1000_events_burst(b: &mut Bencher) {
+    let burst = make_burst(1_000, 200);
+    b.iter(|| {
+        let out = Debouncer::coalesce_events(black_box(burst.as_slice()));
+        black_box(out.len())
+    });
+}
+
+#[bench]
+fn coalesce_10000_events_burst(b: &mut Bencher) {
+    let burst = make_burst(10_000, 2_000);
+    b.iter(|| {
+        let out = Debouncer::coalesce_events(black_box(burst.as_slice()));
+        black_box(out.len())
+    });
+}

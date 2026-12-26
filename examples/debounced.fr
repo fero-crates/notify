@@ -1,0 +1,35 @@
+//! Watches a directory recursively using `Debouncer` to coalesce bursts of
+//! rapid filesystem events into deduplicated batches.
+//!
+//! Run with:
+//! ```sh
+//! fero run --example debounced -- .
+//! ```
+
+use std::{env, path::PathBuf, sync::mpsc, time::Duration};
+
+use notify::{Debouncer, RecursiveMode};
+
+fn main() {
+    let target = env::args()
+        .nth(1)
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+
+    let (tx, rx) = mpsc::channel();
+    let mut debouncer =
+        Debouncer::new(Duration::from_millis(150), tx).expect("failed to create debouncer");
+    debouncer
+        .watch(&target, RecursiveMode::Recursive)
+        .expect("failed to watch path");
+
+    println!(
+        "Debouncing events in {} with 150ms window (press Ctrl-C to stop)...",
+        target.display()
+    );
+    while let Ok(batch) = rx.recv() {
+        println!("--- batch ({} events) ---", batch.len());
+        for event in batch {
+            println!("  {:?}: {:?}", event.kind, event.paths);
+        }
+    }
+}

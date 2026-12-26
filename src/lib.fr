@@ -9,7 +9,7 @@
 //! - **Linux**: `inotify` (`inotify_init1`) multiplexed with a self-pipe via `poll`.
 //! - **macOS**: `kqueue` (`EVFILT_VNODE`) multiplexed with a self-pipe via `EVFILT_READ` and
 //!   recursive directory tracking.
-//! - **JS / Wasm**: stub returning [`ErrorKind::Unsupported`].
+//! - **Other targets** (BSD, WASI, JS / Wasm): stub returning [`ErrorKind::Unsupported`].
 //!
 //! Dropping a [`Watcher`] or [`Debouncer`] cleanly signals its background
 //! thread to exit and joins it with zero handle or file descriptor leaks.
@@ -65,12 +65,12 @@ mod macos;
 #[cfg(target_os = "macos")]
 use macos as platform;
 
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "js")))]
+#[cfg(target_os = "linux")]
 mod linux;
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "js")))]
+#[cfg(target_os = "linux")]
 use linux as platform;
 
-#[cfg(target_os = "js")]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 mod fallback;
 use std::{
     fmt,
@@ -79,7 +79,7 @@ use std::{
 };
 
 pub use debounce::Debouncer;
-#[cfg(target_os = "js")]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 use fallback as platform;
 
 /// Controls whether watching a directory also watches nested subdirectories.
@@ -190,7 +190,7 @@ impl Error {
         Error::new(ErrorKind::Io, message, path)
     }
 
-    #[cfg(target_os = "js")]
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     pub(crate) fn unsupported(message: &str) -> Error {
         Error::new(ErrorKind::Unsupported, message.to_string(), None)
     }
@@ -251,7 +251,7 @@ pub(crate) enum EventSink {
     Callback(Box<dyn EventHandler>),
 }
 
-#[cfg(not(target_os = "js"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 impl EventSink {
     pub(crate) fn send(&mut self, event: Event) {
         match self {
@@ -266,7 +266,7 @@ impl EventSink {
 /// Normalizes a user-supplied path into a clean absolute `PathBuf` while
 /// preserving the user's logical path prefix (so emitted paths match the
 /// watched root without unexpected `\\?\` or `/private` rewrites).
-#[cfg(not(target_os = "js"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub(crate) fn normalize_path(path: &Path) -> Result<PathBuf, Error> {
     use std::path::Component;
 
@@ -293,7 +293,7 @@ pub(crate) fn normalize_path(path: &Path) -> Result<PathBuf, Error> {
 
 /// Resolves a canonical path used as a secondary match key for `unwatch`,
 /// falling back to [`normalize_path`] if the path no longer exists.
-#[cfg(not(target_os = "js"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub(crate) fn canonical_key(path: &Path) -> PathBuf {
     match std::fs::canonicalize(path) {
         Ok(p) => p,
@@ -315,6 +315,24 @@ pub struct Watcher {
 
 impl Watcher {
     /// Creates a new watcher that forwards filesystem events to `tx`.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::{path::Path, sync::mpsc};
+    ///
+    /// use notify::{RecursiveMode, Watcher};
+    ///
+    /// let (tx, rx) = mpsc::channel();
+    /// let mut watcher = Watcher::new(tx).expect("create watcher");
+    /// watcher
+    ///     .watch(Path::new("."), RecursiveMode::NonRecursive)
+    ///     .expect("watch directory");
+    ///
+    /// if let Ok(event) = rx.recv() {
+    ///     println!("{:?}: {:?}", event.kind, event.paths);
+    /// }
+    /// ```
     pub fn new(tx: mpsc::Sender<Event>) -> Result<Watcher, Error> {
         let inner = platform::Backend::new(EventSink::Channel(tx))?;
         Ok(Watcher { inner })
@@ -322,6 +340,22 @@ impl Watcher {
 
     /// Creates a new watcher that invokes `f` on the background watcher thread
     /// for each observed [`Event`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::path::Path;
+    ///
+    /// use notify::{RecursiveMode, Watcher};
+    ///
+    /// let mut watcher = Watcher::with_callback(|event| {
+    ///     println!("{:?}: {:?}", event.kind, event.paths);
+    /// })
+    /// .expect("create watcher");
+    /// watcher
+    ///     .watch(Path::new("."), RecursiveMode::Recursive)
+    ///     .expect("watch directory");
+    /// ```
     pub fn with_callback<F: FnMut(Event) + Send + 'static>(f: F) -> Result<Watcher, Error> {
         let inner = platform::Backend::new(EventSink::Callback(Box::new(FnHandler { f })))?;
         Ok(Watcher { inner })
@@ -332,6 +366,10 @@ impl Watcher {
     /// Both directories and individual files are supported. When `path` is a
     /// directory, `mode` controls whether nested subdirectories are watched
     /// recursively.
+    ///
+    /// On Windows, a single `Watcher` supports up to 63 concurrent watched
+    /// roots (a limit of `WaitForMultipleObjects` with one slot reserved for
+    /// the wake event). Exceeding this limit returns [`ErrorKind::Io`].
     pub fn watch<P: AsRef<Path>>(&mut self, path: P, mode: RecursiveMode) -> Result<(), Error> {
         self.inner.watch(path.as_ref(), mode)
     }

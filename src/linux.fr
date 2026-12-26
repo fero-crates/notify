@@ -52,6 +52,7 @@ const IN_CREATE: u32 = 0x0000_0100;
 const IN_DELETE: u32 = 0x0000_0200;
 const IN_DELETE_SELF: u32 = 0x0000_0400;
 const IN_MOVE_SELF: u32 = 0x0000_0800;
+const IN_Q_OVERFLOW: u32 = 0x0000_4000;
 const IN_IGNORED: u32 = 0x0000_8000;
 const IN_ISDIR: u32 = 0x4000_0000;
 
@@ -129,7 +130,7 @@ impl State {
     }
 
     fn add_wd(&mut self, dir: &Path) -> Result<i32, Error> {
-        let c_path = c_string_bytes(dir.to_string_lossy().as_ref());
+        let c_path = c_path_bytes(dir);
         let wd = unsafe { c_inotify_add_watch(self.inotify_fd, c_path.as_ptr(), WATCH_MASK) };
         if wd < 0 {
             return Err(Error::io(
@@ -226,7 +227,30 @@ impl State {
         false
     }
 
-    fn register_new_subdir(&mut self, parent_wd: i32, subdir: &Path, sink: &mut EventSink) {
+    fn update_moved_subdir(&mut self, from: &Path, to: &Path) {
+        let mut updates: Vec<(i32, PathBuf)> = Vec::new();
+        for (&wd, dir) in self.wd_to_dir.iter() {
+            if let Ok(rel) = dir.strip_prefix(from) {
+                let new_dir = if rel.as_os_str().is_empty() {
+                    to.to_path_buf()
+                } else {
+                    to.join(rel)
+                };
+                updates.push((wd, new_dir));
+            }
+        }
+        for (wd, new_dir) in updates {
+            self.wd_to_dir.insert(wd, new_dir);
+        }
+    }
+
+    fn register_new_subdir(
+        &mut self,
+        parent_wd: i32,
+        subdir: &Path,
+        emit_existing: bool,
+        sink: &mut EventSink,
+    ) {
         let mut recursive_indices: Vec<usize> = Vec::new();
         for (i, r) in self.roots.iter().enumerate() {
             if r.recursive && r.wds.contains(&parent_wd) {
@@ -237,7 +261,7 @@ impl State {
             return;
         }
         let mut created_events: Vec<Event> = Vec::new();
-        let mut first = true;
+        let mut first = emit_existing;
         for idx in recursive_indices {
             let mut wds = std::mem::take(&mut self.roots[idx].wds);
             let emit = first;
@@ -374,9 +398,10 @@ fn set_nonblock_cloexec(fd: i32) {
     }
 }
 
-fn c_string_bytes(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len() + 1);
-    out.extend_from_slice(s.as_bytes());
+fn c_path_bytes(path: &Path) -> Vec<u8> {
+    let raw = path.as_os_str().as_encoded_bytes();
+    let mut out = Vec::with_capacity(raw.len() + 1);
+    out.extend_from_slice(raw);
     out.push(0);
     out
 }
@@ -435,8 +460,10 @@ fn watcher_loop(
         pfds[1].revents = 0;
         let rc = unsafe { c_poll(pfds.as_mut_ptr(), 2, -1) };
         if rc < 0 {
-            // Interrupted (e.g. EINTR) - retry loop.
-            continue;
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
         }
 
         if (pfds[0].revents & POLLIN) != 0 {
@@ -547,6 +574,14 @@ fn drain_inotify(state: &mut State, buf: &mut [u8], sink: &mut EventSink) {
                 break;
             }
 
+            if (mask & IN_Q_OVERFLOW) != 0 {
+                for r in state.roots.iter() {
+                    sink.send(Event::new(EventKind::Other, r.root_path.clone()));
+                }
+                offset = next_offset;
+                continue;
+            }
+
             if (mask & IN_IGNORED) != 0 {
                 state.drop_ignored_wd(wd);
                 offset = next_offset;
@@ -587,13 +622,15 @@ fn drain_inotify(state: &mut State, buf: &mut [u8], sink: &mut EventSink) {
                     sink.send(Event::new(EventKind::Rename, full_path));
                 }
             } else if (mask & IN_MOVED_TO) != 0 {
+                let mut paired_from: Option<PathBuf> = None;
                 if cookie != 0 {
                     if let Some((from_wd, from_name, from_path)) = pending_moves.remove(&cookie) {
                         let matched = state.any_root_matches(from_wd, from_name.as_str())
                             || state.any_root_matches(wd, name.as_str());
                         if matched {
-                            sink.send(Event::rename(from_path, full_path.clone()));
+                            sink.send(Event::rename(from_path.clone(), full_path.clone()));
                         }
+                        paired_from = Some(from_path);
                     } else if state.any_root_matches(wd, name.as_str()) {
                         sink.send(Event::new(EventKind::Rename, full_path.clone()));
                     }
@@ -602,14 +639,19 @@ fn drain_inotify(state: &mut State, buf: &mut [u8], sink: &mut EventSink) {
                 }
 
                 if (mask & IN_ISDIR) != 0 && !name.is_empty() {
-                    state.register_new_subdir(wd, &full_path, sink);
+                    if let Some(from_dir) = paired_from {
+                        state.update_moved_subdir(&from_dir, &full_path);
+                        state.register_new_subdir(wd, &full_path, false, sink);
+                    } else {
+                        state.register_new_subdir(wd, &full_path, true, sink);
+                    }
                 }
             } else if (mask & IN_CREATE) != 0 {
                 if state.any_root_matches(wd, name.as_str()) {
                     sink.send(Event::new(EventKind::Create, full_path.clone()));
                 }
                 if (mask & IN_ISDIR) != 0 && !name.is_empty() {
-                    state.register_new_subdir(wd, &full_path, sink);
+                    state.register_new_subdir(wd, &full_path, true, sink);
                 }
             } else if (mask & (IN_DELETE | IN_DELETE_SELF)) != 0 {
                 if state.any_root_matches(wd, name.as_str()) {

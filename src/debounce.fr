@@ -1,6 +1,7 @@
 //! Event debouncing and pure event-stream coalescing.
 
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::mpsc::{self, RecvTimeoutError},
     thread::{self, JoinHandle},
@@ -9,34 +10,15 @@ use std::{
 
 use crate::{Error, Event, EventKind, RecursiveMode, Watcher};
 
+const MAX_PENDING_EVENTS: usize = 65_536;
+const MAX_LATENCY_MULTIPLIER: u32 = 10;
+
 /// Internal coalescing entry tracking either a single-path state or a paired
 /// rename (`[from, to]`).
 #[derive(Clone, Debug)]
 enum Slot {
     Single { path: PathBuf, kind: EventKind },
     Rename { from: PathBuf, to: PathBuf },
-}
-
-fn find_single(slots: &[Slot], path: &PathBuf) -> Option<usize> {
-    for (i, slot) in slots.iter().enumerate() {
-        if let Slot::Single { path: p, .. } = slot {
-            if p == path {
-                return Some(i);
-            }
-        }
-    }
-    None
-}
-
-fn find_rename_by_to(slots: &[Slot], target: &PathBuf) -> Option<usize> {
-    for (i, slot) in slots.iter().enumerate() {
-        if let Slot::Rename { to, .. } = slot {
-            if to == target {
-                return Some(i);
-            }
-        }
-    }
-    None
 }
 
 fn merge_single_kind(prev: EventKind, next: EventKind) -> Option<EventKind> {
@@ -77,98 +59,152 @@ fn merge_single_kind(prev: EventKind, next: EventKind) -> Option<EventKind> {
     }
 }
 
-fn apply_single(slots: &mut Vec<Slot>, path: PathBuf, kind: EventKind) {
-    // Check if this path is the destination of an earlier paired rename in the
-    // same window.
-    if let Some(idx) = find_rename_by_to(slots, &path) {
-        match kind {
-            EventKind::Remove => {
-                // Renamed a -> b, then removed b: net effect is Remove(a).
-                let from = match &slots[idx] {
-                    Slot::Rename { from, .. } => from.clone(),
-                    _ => unreachable!(),
-                };
-                slots[idx] = Slot::Single {
-                    path: from,
-                    kind: EventKind::Remove,
-                };
-                return;
-            }
-            EventKind::Modify | EventKind::Other | EventKind::Create | EventKind::Rename => {
-                // Keep the paired rename intact.
-                return;
-            }
-        }
-    }
-
-    if let Some(idx) = find_single(slots, &path) {
-        let prev = match &slots[idx] {
-            Slot::Single { kind: k, .. } => *k,
-            _ => unreachable!(),
-        };
-        match merge_single_kind(prev, kind) {
-            Some(merged) => {
-                slots[idx] = Slot::Single { path, kind: merged };
-            }
-            None => {
-                slots.remove(idx);
-            }
-        }
-    } else {
-        slots.push(Slot::Single { path, kind });
-    }
+struct Coalescer {
+    slots: Vec<Option<Slot>>,
+    single_idx: HashMap<PathBuf, usize>,
+    rename_to_idx: HashMap<PathBuf, usize>,
 }
 
-fn apply_paired_rename(slots: &mut Vec<Slot>, from: PathBuf, to: PathBuf) {
-    if from == to {
-        return;
-    }
-
-    // Chain `Rename(a -> b)` + `Rename(b -> c)` into `Rename(a -> c)`.
-    if let Some(idx) = find_rename_by_to(slots, &from) {
-        let orig_from = match &slots[idx] {
-            Slot::Rename { from: f, .. } => f.clone(),
-            _ => unreachable!(),
-        };
-        if orig_from == to {
-            // Renamed a -> b -> a: net no-op.
-            slots.remove(idx);
-        } else {
-            slots[idx] = Slot::Rename {
-                from: orig_from,
-                to,
-            };
+impl Coalescer {
+    fn new(capacity: usize) -> Coalescer {
+        Coalescer {
+            slots: Vec::with_capacity(capacity),
+            single_idx: HashMap::new(),
+            rename_to_idx: HashMap::new(),
         }
-        return;
     }
 
-    // If `from` was created in this same window, `Create(a)` + `Rename(a -> b)`
-    // simplifies to `Create(b)` (dropping `a`).
-    if let Some(idx) = find_single(slots, &from) {
-        let prev = match &slots[idx] {
-            Slot::Single { kind: k, .. } => *k,
-            _ => unreachable!(),
-        };
-        slots.remove(idx);
-        if prev == EventKind::Create {
-            apply_single(slots, to, EventKind::Create);
+    fn apply_single(&mut self, path: PathBuf, kind: EventKind) {
+        // Check if this path is the destination of an earlier paired rename in
+        // the same window.
+        if let Some(&idx) = self.rename_to_idx.get(&path) {
+            match kind {
+                EventKind::Remove => {
+                    // Renamed a -> b, then removed b: net effect is Remove(a).
+                    self.rename_to_idx.remove(&path);
+                    let Some(Slot::Rename { from, .. }) = self.slots[idx].take() else {
+                        unreachable!();
+                    };
+                    if !self.single_idx.contains_key(&from)
+                        && !self.rename_to_idx.contains_key(&from)
+                    {
+                        self.slots[idx] = Some(Slot::Single {
+                            path: from.clone(),
+                            kind: EventKind::Remove,
+                        });
+                        self.single_idx.insert(from, idx);
+                    } else {
+                        self.apply_single(from, EventKind::Remove);
+                    }
+                    return;
+                }
+                EventKind::Modify | EventKind::Other | EventKind::Create | EventKind::Rename => {
+                    // Keep the paired rename intact.
+                    return;
+                }
+            }
+        }
+
+        if let Some(&idx) = self.single_idx.get(&path) {
+            let prev = match &self.slots[idx] {
+                Some(Slot::Single { kind: k, .. }) => *k,
+                _ => unreachable!(),
+            };
+            match merge_single_kind(prev, kind) {
+                Some(merged) => {
+                    self.slots[idx] = Some(Slot::Single { path, kind: merged });
+                }
+                None => {
+                    self.slots[idx] = None;
+                    self.single_idx.remove(&path);
+                }
+            }
+        } else {
+            let idx = self.slots.len();
+            self.slots.push(Some(Slot::Single {
+                path: path.clone(),
+                kind,
+            }));
+            self.single_idx.insert(path, idx);
+        }
+    }
+
+    fn clear_overwritten_dest(&mut self, to: &PathBuf, incoming_from: &PathBuf) {
+        // Drop any prior single-path event for `to` (Create, Modify, Remove,
+        // etc.) since `to` is now overwritten by the paired rename.
+        if let Some(idx) = self.single_idx.remove(to) {
+            self.slots[idx] = None;
+        }
+        // If `to` was the destination of an earlier paired rename `orig -> to`,
+        // overwriting `to` leaves `orig` removed.
+        if let Some(idx) = self.rename_to_idx.remove(to) {
+            if let Some(Slot::Rename { from: old_from, .. }) = self.slots[idx].take() {
+                if &old_from != incoming_from {
+                    self.apply_single(old_from, EventKind::Remove);
+                }
+            }
+        }
+    }
+
+    fn apply_paired_rename(&mut self, from: PathBuf, to: PathBuf) {
+        if from == to {
             return;
         }
-    }
 
-    // If `to` had a prior Remove in this window, drop that stale Remove before
-    // recording the rename onto `to`.
-    if let Some(idx) = find_single(slots, &to) {
-        let prev = match &slots[idx] {
-            Slot::Single { kind: k, .. } => *k,
-            _ => unreachable!(),
-        };
-        if prev == EventKind::Remove {
-            slots.remove(idx);
+        // Chain `Rename(a -> b)` + `Rename(b -> c)` into `Rename(a -> c)`.
+        if let Some(idx) = self.rename_to_idx.remove(&from) {
+            let Some(Slot::Rename {
+                from: orig_from, ..
+            }) = self.slots[idx].take() else {
+                unreachable!();
+            };
+            if orig_from == to {
+                // Renamed a -> b -> a: net no-op.
+                return;
+            }
+            self.clear_overwritten_dest(&to, &orig_from);
+            self.slots[idx] = Some(Slot::Rename {
+                from: orig_from,
+                to: to.clone(),
+            });
+            self.rename_to_idx.insert(to, idx);
+            return;
         }
+
+        // If `from` was created in this same window, `Create(a)` + `Rename(a -> b)`
+        // simplifies to `Create(b)` (dropping `a`).
+        if let Some(idx) = self.single_idx.remove(&from) {
+            let Some(Slot::Single { kind: prev, .. }) = self.slots[idx].take() else {
+                unreachable!();
+            };
+            if prev == EventKind::Create {
+                self.apply_single(to, EventKind::Create);
+                return;
+            }
+        }
+
+        self.clear_overwritten_dest(&to, &from);
+
+        let idx = self.slots.len();
+        self.slots.push(Some(Slot::Rename {
+            from,
+            to: to.clone(),
+        }));
+        self.rename_to_idx.insert(to, idx);
     }
 
-    slots.push(Slot::Rename { from, to });
+    fn into_events(self) -> Vec<Event> {
+        let mut out = Vec::with_capacity(self.single_idx.len() + self.rename_to_idx.len());
+        for entry in self.slots {
+            if let Some(slot) = entry {
+                match slot {
+                    Slot::Single { path, kind } => out.push(Event::new(kind, path)),
+                    Slot::Rename { from, to } => out.push(Event::rename(from, to)),
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Filesystem watcher that debounces and coalesces bursts of events into
@@ -188,6 +224,24 @@ pub struct Debouncer {
 impl Debouncer {
     /// Creates a new debouncer that buffers events for `delay` and delivers
     /// coalesced batches to `tx`.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::{path::Path, sync::mpsc, time::Duration};
+    ///
+    /// use notify::{Debouncer, RecursiveMode};
+    ///
+    /// let (tx, rx) = mpsc::channel();
+    /// let mut debouncer = Debouncer::new(Duration::from_millis(100), tx).expect("create debouncer");
+    /// debouncer
+    ///     .watch(Path::new("."), RecursiveMode::Recursive)
+    ///     .expect("watch directory");
+    ///
+    /// while let Ok(batch) = rx.recv() {
+    ///     println!("received {} coalesced events", batch.len());
+    /// }
+    /// ```
     pub fn new(delay: Duration, tx: mpsc::Sender<Vec<Event>>) -> Result<Debouncer, Error> {
         let (raw_tx, raw_rx) = mpsc::channel::<Event>();
         let watcher = Watcher::new(raw_tx)?;
@@ -235,24 +289,17 @@ impl Debouncer {
     /// );
     /// ```
     pub fn coalesce_events(events: &[Event]) -> Vec<Event> {
-        let mut slots: Vec<Slot> = Vec::new();
+        let mut coalescer = Coalescer::new(events.len());
 
         for ev in events.iter() {
             if ev.kind == EventKind::Rename && ev.paths.len() >= 2 {
-                apply_paired_rename(&mut slots, ev.paths[0].clone(), ev.paths[1].clone());
+                coalescer.apply_paired_rename(ev.paths[0].clone(), ev.paths[1].clone());
             } else if let Some(path) = ev.paths.first() {
-                apply_single(&mut slots, path.clone(), ev.kind);
+                coalescer.apply_single(path.clone(), ev.kind);
             }
         }
 
-        let mut out = Vec::with_capacity(slots.len());
-        for slot in slots {
-            match slot {
-                Slot::Single { path, kind } => out.push(Event::new(kind, path)),
-                Slot::Rename { from, to } => out.push(Event::rename(from, to)),
-            }
-        }
-        out
+        coalescer.into_events()
     }
 
     /// Starts watching `path` with the given [`RecursiveMode`].
@@ -301,11 +348,15 @@ fn flush_pending(pending: &mut Vec<Event>, tx: &mpsc::Sender<Vec<Event>>) -> boo
 
 fn debounce_loop(delay: Duration, rx: mpsc::Receiver<Event>, tx: mpsc::Sender<Vec<Event>>) {
     let mut pending: Vec<Event> = Vec::new();
-    let mut deadline: Option<Instant> = None;
+    let mut quiet_deadline: Option<Instant> = None;
+    let mut max_deadline: Option<Instant> = None;
+    let max_latency = delay
+        .checked_mul(MAX_LATENCY_MULTIPLIER)
+        .unwrap_or(Duration::MAX);
 
     loop {
-        match deadline {
-            None => match rx.recv() {
+        match (quiet_deadline, max_deadline) {
+            (None, _) => match rx.recv() {
                 Ok(ev) => {
                     pending.push(ev);
                     if delay.is_zero() {
@@ -313,28 +364,45 @@ fn debounce_loop(delay: Duration, rx: mpsc::Receiver<Event>, tx: mpsc::Sender<Ve
                             break;
                         }
                     } else {
-                        deadline = Some(Instant::now() + delay);
+                        let now = Instant::now();
+                        quiet_deadline = now.checked_add(delay);
+                        max_deadline = now.checked_add(max_latency);
                     }
                 }
                 Err(_) => break,
             },
-            Some(dl) => {
+            (Some(q_dl), max_dl) => {
+                let effective_dl = match max_dl {
+                    Some(m_dl) if m_dl < q_dl => m_dl,
+                    _ => q_dl,
+                };
                 let now = Instant::now();
-                if now >= dl {
-                    deadline = None;
+                if now >= effective_dl || pending.len() >= MAX_PENDING_EVENTS {
+                    quiet_deadline = None;
+                    max_deadline = None;
                     if !flush_pending(&mut pending, &tx) {
                         break;
                     }
                     continue;
                 }
-                let remaining = dl.duration_since(now);
+                let remaining = effective_dl.duration_since(now);
                 match rx.recv_timeout(remaining) {
                     Ok(ev) => {
                         pending.push(ev);
-                        deadline = Some(Instant::now() + delay);
+                        if pending.len() >= MAX_PENDING_EVENTS {
+                            quiet_deadline = None;
+                            max_deadline = None;
+                            if !flush_pending(&mut pending, &tx) {
+                                break;
+                            }
+                        } else {
+                            let next = Instant::now();
+                            quiet_deadline = next.checked_add(delay);
+                        }
                     }
                     Err(RecvTimeoutError::Timeout) => {
-                        deadline = None;
+                        quiet_deadline = None;
+                        max_deadline = None;
                         if !flush_pending(&mut pending, &tx) {
                             break;
                         }
@@ -489,6 +557,45 @@ mod tests {
                 Event::new(EventKind::Create, p1),
                 Event::new(EventKind::Modify, p2),
             ]
+        );
+    }
+
+    #[test]
+    fn coalesce_rename_overwriting_prior_create_or_modify_drops_stale_dest() {
+        let a = PathBuf::from("/tmp/a.txt");
+        let b = PathBuf::from("/tmp/b.txt");
+
+        let events_modify = vec![
+            Event::new(EventKind::Modify, b.clone()),
+            Event::rename(a.clone(), b.clone()),
+        ];
+        assert_eq!(
+            Debouncer::coalesce_events(&events_modify),
+            vec![Event::rename(a.clone(), b.clone())]
+        );
+
+        let events_create = vec![
+            Event::new(EventKind::Create, b.clone()),
+            Event::rename(a.clone(), b.clone()),
+        ];
+        assert_eq!(
+            Debouncer::coalesce_events(&events_create),
+            vec![Event::rename(a, b)]
+        );
+    }
+
+    #[test]
+    fn coalesce_rename_overwriting_prior_rename_destination() {
+        let x = PathBuf::from("/tmp/x.txt");
+        let a = PathBuf::from("/tmp/a.txt");
+        let b = PathBuf::from("/tmp/b.txt");
+        let events = vec![
+            Event::rename(x.clone(), b.clone()),
+            Event::rename(a.clone(), b.clone()),
+        ];
+        assert_eq!(
+            Debouncer::coalesce_events(&events),
+            vec![Event::new(EventKind::Remove, x), Event::rename(a, b)]
         );
     }
 }

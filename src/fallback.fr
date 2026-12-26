@@ -1,4 +1,4 @@
-//! Fallback stub backend for unsupported targets (e.g., JS / Wasm).
+//! Fallback stub backend for unsupported targets (e.g., BSD, WASI, JS / Wasm).
 
 use std::path::Path;
 
