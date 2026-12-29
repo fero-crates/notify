@@ -17,8 +17,16 @@ const MAX_LATENCY_MULTIPLIER: u32 = 10;
 /// rename (`[from, to]`).
 #[derive(Clone, Debug)]
 enum Slot {
-    Single { path: PathBuf, kind: EventKind },
-    Rename { from: PathBuf, to: PathBuf },
+    Single {
+        path: PathBuf,
+        kind: EventKind,
+    },
+    /// `modified` is true if the content changed as well.
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+        modified: bool,
+    },
 }
 
 fn merge_single_kind(prev: EventKind, next: EventKind) -> Option<EventKind> {
@@ -98,7 +106,14 @@ impl Coalescer {
                     }
                     return;
                 }
-                EventKind::Modify | EventKind::Other | EventKind::Create | EventKind::Rename => {
+                EventKind::Modify | EventKind::Create => {
+                    // The renamed file was written, or another one took its place.
+                    if let Some(Slot::Rename { modified, .. }) = &mut self.slots[idx] {
+                        *modified = true;
+                    }
+                    return;
+                }
+                EventKind::Other | EventKind::Rename => {
                     // Keep the paired rename intact.
                     return;
                 }
@@ -154,25 +169,37 @@ impl Coalescer {
         // Chain `Rename(a -> b)` + `Rename(b -> c)` into `Rename(a -> c)`.
         if let Some(idx) = self.rename_to_idx.remove(&from) {
             let Some(Slot::Rename {
-                from: orig_from, ..
+                from: orig_from,
+                modified,
+                ..
             }) = self.slots[idx].take() else {
                 unreachable!();
             };
             if orig_from == to {
-                // Renamed a -> b -> a: net no-op.
+                // Renamed a -> b -> a: only a change of the content is left.
+                let mut changed = modified;
+                if let Some(old) = self.single_idx.remove(&to) {
+                    self.slots[old] = None;
+                    changed = true;
+                }
+                if changed {
+                    self.apply_single(to, EventKind::Modify);
+                }
                 return;
             }
             self.clear_overwritten_dest(&to, &orig_from);
             self.slots[idx] = Some(Slot::Rename {
                 from: orig_from,
                 to: to.clone(),
+                modified,
             });
             self.rename_to_idx.insert(to, idx);
             return;
         }
 
         // If `from` was created in this same window, `Create(a)` + `Rename(a -> b)`
-        // simplifies to `Create(b)` (dropping `a`).
+        // simplifies to `Create(b)` (dropping `a`). A file that was changed first keeps the change.
+        let mut modified = false;
         if let Some(idx) = self.single_idx.remove(&from) {
             let Some(Slot::Single { kind: prev, .. }) = self.slots[idx].take() else {
                 unreachable!();
@@ -181,6 +208,7 @@ impl Coalescer {
                 self.apply_single(to, EventKind::Create);
                 return;
             }
+            modified = prev == EventKind::Modify || prev == EventKind::Remove;
         }
 
         self.clear_overwritten_dest(&to, &from);
@@ -189,6 +217,7 @@ impl Coalescer {
         self.slots.push(Some(Slot::Rename {
             from,
             to: to.clone(),
+            modified,
         }));
         self.rename_to_idx.insert(to, idx);
     }
@@ -199,7 +228,11 @@ impl Coalescer {
             if let Some(slot) = entry {
                 match slot {
                     Slot::Single { path, kind } => out.push(Event::new(kind, path)),
-                    Slot::Rename { from, to } => out.push(Event::rename(from, to)),
+                    Slot::Rename { from, to, modified } => {
+                        let changed = modified.then(|| Event::new(EventKind::Modify, to.clone()));
+                        out.push(Event::rename(from, to));
+                        out.extend(changed);
+                    }
                 }
             }
         }
@@ -267,6 +300,7 @@ impl Debouncer {
     /// - `Remove` + `Create` on the same path collapses to `Modify`.
     /// - Paired `Rename(a -> b)` followed by `Rename(b -> c)` chains into `Rename(a -> c)` (and `a
     ///   -> b -> a` cancels out).
+    /// - `Modify` before or after a paired `Rename(a -> b)` is kept: `Rename(a -> b)`, `Modify(b)`.
     /// - `Create(a)` followed by paired `Rename(a -> b)` collapses to `Create(b)`.
     /// - Paired `Rename(a -> b)` followed by `Remove(b)` collapses to `Remove(a)`.
     ///
@@ -582,6 +616,38 @@ mod tests {
             Debouncer::coalesce_events(&events_create),
             vec![Event::rename(a, b)]
         );
+    }
+
+    #[test]
+    fn coalesce_keeps_a_change_next_to_a_rename() {
+        let a = PathBuf::from("/tmp/a.txt");
+        let b = PathBuf::from("/tmp/b.txt");
+        let t = PathBuf::from("/tmp/t.txt");
+        let both = vec![
+            Event::rename(a.clone(), b.clone()),
+            Event::new(EventKind::Modify, b.clone()),
+        ];
+        assert_eq!(Debouncer::coalesce_events(&both), both, "written after");
+        let before = [
+            Event::new(EventKind::Modify, a.clone()),
+            Event::rename(a.clone(), b.clone()),
+        ];
+        assert_eq!(Debouncer::coalesce_events(&before), both, "written before");
+        let there_and_back = [
+            Event::rename(a.clone(), b.clone()),
+            Event::new(EventKind::Modify, b.clone()),
+            Event::rename(b.clone(), a.clone()),
+        ];
+        assert_eq!(
+            Debouncer::coalesce_events(&there_and_back),
+            vec![Event::new(EventKind::Modify, a.clone())]
+        );
+        let atomic_save = [
+            Event::rename(a, b.clone()),
+            Event::new(EventKind::Create, t.clone()),
+            Event::rename(t, b),
+        ];
+        assert_eq!(Debouncer::coalesce_events(&atomic_save), both, "replaced");
     }
 
     #[test]
