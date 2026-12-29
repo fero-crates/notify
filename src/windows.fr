@@ -494,7 +494,14 @@ fn watcher_loop(cmd_rx: mpsc::Receiver<Command>, wake_event: usize, mut sink: Ev
             if watches[idx].arm().is_err() {
                 // Watched directory was likely removed or invalidated.
                 let dead = watches.swap_remove(idx);
+                let root_path = dead.root_path.clone();
                 dead.close();
+                let kind = if root_path.exists() {
+                    EventKind::Other
+                } else {
+                    EventKind::Remove
+                };
+                sink.send(Event::new(kind, root_path));
             }
         } else {
             // WAIT_FAILED or unexpected wait result; exit cleanly if channel is

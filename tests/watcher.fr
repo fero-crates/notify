@@ -375,3 +375,127 @@ fn debouncer_coalesces_rapid_writes() {
         "dropping debouncer took too long"
     );
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+extern "C" {
+    fn mkfifo(path: *const u8, mode: u32) -> i32;
+}
+
+/// What arrives within `settle`, as "kind name".
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn collect(rx: &mpsc::Receiver<Event>, settle: Duration) -> Vec<String> {
+    thread::sleep(settle);
+    let mut out = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        for p in ev.paths.iter() {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+            out.push(format!("{:?} {}", ev.kind, name.unwrap_or_default()));
+        }
+    }
+    out
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn a_pipe_does_not_block_watch() {
+    let dir = TempDir::new("pipe");
+    let pipe = format!("{}\0", dir.path().join("pipe").display());
+    assert_eq!(unsafe { mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let (tx, rx) = mpsc::channel::<Event>();
+    let path = dir.path().to_path_buf();
+    let (done_tx, done_rx) = mpsc::channel::<Watcher>();
+    thread::spawn(move || {
+        let mut watcher = Watcher::new(tx).expect("watcher");
+        watcher
+            .watch(&path, RecursiveMode::Recursive)
+            .expect("watch");
+        let _ = done_tx.send(watcher);
+    });
+    let _watcher = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("watch returns although nobody writes to the pipe");
+    fs::write(dir.path().join("a.txt"), "x").expect("write");
+    let hit = wait_for_event(&rx, Duration::from_secs(5), |ev| {
+        event_has_path(ev, &dir.path().join("a.txt"))
+    });
+    assert!(hit.is_some());
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn a_replaced_directory_is_watched_again() {
+    let dir = TempDir::new("replaced");
+    let sub = dir.path().join("sub");
+    let other = TempDir::new("replacement");
+    fs::create_dir(&sub).expect("sub");
+    let (tx, rx) = mpsc::channel::<Event>();
+    let mut watcher = Watcher::new(tx).expect("watcher");
+    watcher
+        .watch(dir.path(), RecursiveMode::Recursive)
+        .expect("watch");
+    // Another directory takes the place of the empty one in one step.
+    fs::rename(other.path(), &sub).expect("rename");
+    drain_events(&rx, Duration::from_millis(500));
+    fs::write(sub.join("inside.txt"), "x").expect("write");
+    let hit = wait_for_event(&rx, Duration::from_secs(5), |ev| {
+        event_has_path(ev, &sub.join("inside.txt"))
+    });
+    assert!(hit.is_some(), "events below the new directory");
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn a_removed_or_renamed_root_is_reported() {
+    let dir = TempDir::new("root");
+    let (tx, rx) = mpsc::channel::<Event>();
+    let mut watcher = Watcher::new(tx).expect("watcher");
+    let gone = dir.path().join("gone");
+    let moved = dir.path().join("moved");
+    fs::create_dir(&gone).expect("gone");
+    fs::create_dir(&moved).expect("moved");
+    watcher
+        .watch(&gone, RecursiveMode::Recursive)
+        .expect("watch");
+    watcher
+        .watch(&moved, RecursiveMode::Recursive)
+        .expect("watch");
+    fs::remove_dir(&gone).expect("remove");
+    fs::rename(&moved, dir.path().join("elsewhere")).expect("rename");
+    let seen = collect(&rx, Duration::from_millis(800));
+    assert!(seen.contains(&"Remove gone".to_string()), "{:?}", seen);
+    assert!(seen.contains(&"Rename moved".to_string()), "{:?}", seen);
+    // The new place is not watched, and the old one can be watched again.
+    fs::write(dir.path().join("elsewhere/x.txt"), "x").expect("write");
+    let late = collect(&rx, Duration::from_millis(300));
+    assert!(!late.iter().any(|e| e.ends_with("x.txt")), "{:?}", late);
+    fs::create_dir(&gone).expect("again");
+    watcher
+        .watch(&gone, RecursiveMode::Recursive)
+        .expect("watch again");
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn dot_dot_after_a_link_leads_to_the_parent_of_its_target() {
+    let dir = TempDir::new("dotdot");
+    fs::create_dir_all(dir.path().join("real/inner")).expect("dirs");
+    fs::create_dir(dir.path().join("links")).expect("dir");
+    std::os::unix::fs::symlink(
+        dir.path().join("real/inner"),
+        dir.path().join("links/to_inner"),
+    )
+    .expect("symlink");
+    let (tx, rx) = mpsc::channel::<Event>();
+    let mut watcher = Watcher::new(tx).expect("watcher");
+    watcher
+        .watch(
+            dir.path().join("links/to_inner/.."),
+            RecursiveMode::NonRecursive,
+        )
+        .expect("watch");
+    fs::write(dir.path().join("real/new.txt"), "x").expect("write");
+    let hit = wait_for_event(&rx, Duration::from_secs(5), |ev| {
+        event_has_path(ev, &dir.path().join("real/new.txt"))
+    });
+    assert!(hit.is_some());
+}

@@ -66,6 +66,10 @@ const WATCH_MASK: u32 = IN_MODIFY
     | IN_DELETE_SELF
     | IN_MOVE_SELF;
 
+const ENOENT: i32 = 2;
+const EACCES: i32 = 13;
+const ENOTDIR: i32 = 20;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PollFd {
@@ -117,6 +121,8 @@ struct State {
     roots: Vec<RootWatch>,
     wd_to_dir: HashMap<i32, PathBuf>,
     wd_refcount: HashMap<i32, usize>,
+    /// Whether the last failed `add_wd` concerned only its own directory.
+    can_go_on: bool,
 }
 
 impl State {
@@ -126,6 +132,7 @@ impl State {
             roots: Vec::new(),
             wd_to_dir: HashMap::new(),
             wd_refcount: HashMap::new(),
+            can_go_on: true,
         }
     }
 
@@ -133,10 +140,13 @@ impl State {
         let c_path = c_path_bytes(dir);
         let wd = unsafe { c_inotify_add_watch(self.inotify_fd, c_path.as_ptr(), WATCH_MASK) };
         if wd < 0 {
-            return Err(Error::io(
-                format!("inotify_add_watch failed for {}", dir.display()),
-                Some(dir.to_path_buf()),
-            ));
+            let err = std::io::Error::last_os_error();
+            // Gone again or not readable: other directories can still be watched.
+            self.can_go_on = matches!(
+                err.raw_os_error(),
+                Some(ENOENT) | Some(EACCES) | Some(ENOTDIR)
+            );
+            return Err(Error::os("inotify_add_watch", dir, &err));
         }
         self.wd_to_dir.insert(wd, dir.to_path_buf());
         Ok(wd)
@@ -178,8 +188,12 @@ impl State {
                 if emit_existing {
                     out_events.push(Event::new(EventKind::Create, child.clone()));
                 }
-                if is_dir && self.attach_wd(root_wds, &child).is_ok() {
-                    stack.push(child);
+                if is_dir {
+                    match self.attach_wd(root_wds, &child) {
+                        Ok(_) => stack.push(child),
+                        Err(e) if !self.can_go_on => return Err(e),
+                        Err(_) => {}
+                    }
                 }
             }
         }
@@ -197,6 +211,37 @@ impl State {
                 }
             } else {
                 self.wd_refcount.insert(wd, count - 1);
+            }
+        }
+    }
+
+    /// The watches of `dir` and everything below it.
+    fn wds_below(&self, dir: &Path) -> Vec<i32> {
+        self.wd_to_dir
+            .iter()
+            .filter(|(_, d)| d.starts_with(dir))
+            .map(|(&wd, _)| wd)
+            .collect()
+    }
+
+    /// Ends watches of directories which left the watched tree.
+    fn drop_wds(&mut self, wds: &[i32]) {
+        for &wd in wds {
+            self.drop_ignored_wd(wd);
+            unsafe {
+                c_inotify_rm_watch(self.inotify_fd, wd);
+            }
+        }
+    }
+
+    /// After lost events: watches the directories that were made in the meantime.
+    fn rescan(&mut self) {
+        for i in 0..self.roots.len() {
+            if self.roots[i].recursive {
+                let mut wds = std::mem::take(&mut self.roots[i].wds);
+                let dir = self.roots[i].root_path.clone();
+                let _ = self.register_tree(&mut wds, &dir, true, false, &mut Vec::new());
+                self.roots[i].wds = wds;
             }
         }
     }
@@ -262,15 +307,20 @@ impl State {
         }
         let mut created_events: Vec<Event> = Vec::new();
         let mut first = emit_existing;
+        let mut failed = false;
         for idx in recursive_indices {
             let mut wds = std::mem::take(&mut self.roots[idx].wds);
             let emit = first;
             first = false;
-            let _ = self.register_tree(&mut wds, subdir, true, emit, &mut created_events);
+            let res = self.register_tree(&mut wds, subdir, true, emit, &mut created_events);
+            failed |= res.is_err() && !self.can_go_on;
             self.roots[idx].wds = wds;
         }
         for ev in created_events {
             sink.send(ev);
+        }
+        if failed {
+            sink.send(Event::new(EventKind::Other, subdir.to_path_buf()));
         }
     }
 }
@@ -555,11 +605,24 @@ fn watcher_loop(
     }
 }
 
+/// The first half of a rename.
+struct MovedFrom {
+    wd: i32,
+    name: String,
+    path: PathBuf,
+    /// Watches of the moved directory and everything below it.
+    below: Vec<i32>,
+}
+
 fn drain_inotify(state: &mut State, buf: &mut [u8], sink: &mut EventSink) {
-    let mut pending_moves: HashMap<u32, (i32, String, PathBuf)> = HashMap::new();
+    let mut pending_moves: HashMap<u32, MovedFrom> = HashMap::new();
     let mut pending_move_order: Vec<u32> = Vec::new();
 
-    loop {
+    // Stops now and then even if events never stop, so that `watch`, `unwatch` and `drop` are
+    // answered. Not between the two halves of a rename, if possible.
+    let mut reads = 0;
+    while reads < 64 || (reads < 1024 && !pending_moves.is_empty()) {
+        reads += 1;
         let n = unsafe { c_read(state.inotify_fd, buf.as_mut_ptr(), buf.len()) };
         if n <= 0 {
             break;
@@ -582,6 +645,7 @@ fn drain_inotify(state: &mut State, buf: &mut [u8], sink: &mut EventSink) {
             }
 
             if (mask & IN_Q_OVERFLOW) != 0 {
+                state.rescan();
                 for r in state.roots.iter() {
                     sink.send(Event::new(EventKind::Other, r.root_path.clone()));
                 }
@@ -624,15 +688,29 @@ fn drain_inotify(state: &mut State, buf: &mut [u8], sink: &mut EventSink) {
                     if !pending_moves.contains_key(&cookie) {
                         pending_move_order.push(cookie);
                     }
-                    pending_moves.insert(cookie, (wd, name, full_path));
+                    let below = if (mask & IN_ISDIR) != 0 {
+                        state.wds_below(&full_path)
+                    } else {
+                        Vec::new()
+                    };
+                    pending_moves.insert(
+                        cookie,
+                        MovedFrom {
+                            wd,
+                            name,
+                            path: full_path,
+                            below,
+                        },
+                    );
                 } else if state.any_root_matches(wd, name.as_str()) {
                     sink.send(Event::new(EventKind::Rename, full_path));
                 }
             } else if (mask & IN_MOVED_TO) != 0 {
                 let mut paired_from: Option<PathBuf> = None;
                 if cookie != 0 {
-                    if let Some((from_wd, from_name, from_path)) = pending_moves.remove(&cookie) {
-                        let matched = state.any_root_matches(from_wd, from_name.as_str())
+                    if let Some(from) = pending_moves.remove(&cookie) {
+                        let from_path = from.path;
+                        let matched = state.any_root_matches(from.wd, from.name.as_str())
                             || state.any_root_matches(wd, name.as_str());
                         if matched {
                             sink.send(Event::rename(from_path.clone(), full_path.clone()));
@@ -666,7 +744,13 @@ fn drain_inotify(state: &mut State, buf: &mut [u8], sink: &mut EventSink) {
                 }
             } else if (mask & IN_MOVE_SELF) != 0 {
                 if state.any_root_matches(wd, name.as_str()) {
-                    sink.send(Event::new(EventKind::Rename, full_path));
+                    sink.send(Event::new(EventKind::Rename, full_path.clone()));
+                }
+                // A root that moved away: its new path is not known, so its events would carry
+                // wrong paths.
+                if state.roots.iter().any(|r| r.root_path == full_path) {
+                    let below = state.wds_below(&full_path);
+                    state.drop_wds(&below);
                 }
             } else if (mask & (IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE)) != 0
                 && state.any_root_matches(wd, name.as_str())
@@ -681,10 +765,11 @@ fn drain_inotify(state: &mut State, buf: &mut [u8], sink: &mut EventSink) {
     // Flush any unpaired IN_MOVED_FROM events (e.g., moved outside watched
     // tree).
     for cookie in pending_move_order {
-        if let Some((from_wd, from_name, from_path)) = pending_moves.remove(&cookie) {
-            if state.any_root_matches(from_wd, from_name.as_str()) {
-                sink.send(Event::new(EventKind::Rename, from_path));
+        if let Some(from) = pending_moves.remove(&cookie) {
+            if state.any_root_matches(from.wd, from.name.as_str()) {
+                sink.send(Event::new(EventKind::Rename, from.path));
             }
+            state.drop_wds(&from.below);
         }
     }
 }

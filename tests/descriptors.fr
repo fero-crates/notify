@@ -1,0 +1,70 @@
+//! Running out of file descriptors. In its own test program, because it lowers the limit of the
+//! whole process.
+
+#![cfg(target_os = "macos")]
+
+use std::{fs, sync::mpsc, thread, time::Duration};
+
+use notify::{ErrorKind, Event, EventKind, RecursiveMode, Watcher};
+
+#[repr(C)]
+struct RLimit {
+    cur: u64,
+    max: u64,
+}
+
+extern "C" {
+    fn getrlimit(resource: i32, limit: *mut RLimit) -> i32;
+    fn setrlimit(resource: i32, limit: *const RLimit) -> i32;
+}
+
+const RLIMIT_NOFILE: i32 = 8;
+
+#[test]
+fn watch_fails_without_descriptors_and_reports_no_removals() {
+    let mut old = RLimit { cur: 0, max: 0 };
+    unsafe {
+        assert_eq!(getrlimit(RLIMIT_NOFILE, &mut old), 0);
+        let low = RLimit {
+            cur: 64,
+            max: old.max,
+        };
+        assert_eq!(setrlimit(RLIMIT_NOFILE, &low), 0);
+    }
+
+    let base = std::env::temp_dir().join(format!("fero_notify_fds_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join("many")).expect("dir");
+    fs::create_dir_all(base.join("few")).expect("dir");
+    for i in 0..100 {
+        fs::write(base.join("many").join(format!("{}.txt", i)), "x").expect("write");
+    }
+    fs::write(base.join("few/kept.txt"), "x").expect("write");
+
+    let (tx, rx) = mpsc::channel::<Event>();
+    let mut watcher = Watcher::new(tx).expect("watcher");
+    let err = watcher
+        .watch(base.join("many"), RecursiveMode::Recursive)
+        .expect_err("more files than descriptors");
+    assert_eq!(err.kind(), ErrorKind::Io);
+
+    // The descriptors of the failed watch are free again.
+    watcher
+        .watch(base.join("few"), RecursiveMode::Recursive)
+        .expect("watch");
+
+    // Take all descriptors, then change the directory: it cannot be read now.
+    let mut taken = Vec::new();
+    while let Ok(f) = fs::File::open("/dev/null") {
+        taken.push(f);
+    }
+    fs::rename(base.join("many/0.txt"), base.join("few/new.txt")).expect("rename");
+    thread::sleep(Duration::from_millis(500));
+    drop(taken);
+    let kinds: Vec<EventKind> = rx.try_iter().map(|e| e.kind).collect();
+    assert!(!kinds.contains(&EventKind::Remove), "{:?}", kinds);
+    assert!(!kinds.is_empty());
+
+    drop(watcher);
+    let _ = fs::remove_dir_all(&base);
+}

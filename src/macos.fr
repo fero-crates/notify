@@ -63,6 +63,9 @@ const O_EVTONLY: i32 = 0x8000;
 const O_CLOEXEC: i32 = 0x0100_0000;
 const O_NONBLOCK: i32 = 0x0004;
 
+const ENFILE: i32 = 23;
+const EMFILE: i32 = 24;
+
 const F_SETFD: i32 = 2;
 const F_GETFL: i32 = 3;
 const F_SETFL: i32 = 4;
@@ -134,7 +137,18 @@ impl RootWatch {
 #[derive(Clone, Copy)]
 struct ChildEntry {
     is_dir: bool,
+    /// Pipes, sockets and devices are listed but not opened.
+    is_special: bool,
     id: Option<(u64, u64)>,
+}
+
+impl ChildEntry {
+    /// Whether another directory has taken this name, or a file and a directory changed places.
+    /// (A replaced file is reported by the event of the file itself.)
+    fn is_replaced_by(&self, new: &ChildEntry) -> bool {
+        self.is_dir != new.is_dir
+            || (self.is_dir && self.id.is_some() && new.id.is_some() && self.id != new.id)
+    }
 }
 
 struct NodeWatch {
@@ -142,11 +156,14 @@ struct NodeWatch {
     is_dir: bool,
     children: HashMap<String, ChildEntry>,
     root_id: u64,
+    /// Tells two files apart that got the same descriptor one after the other.
+    serial: u64,
 }
 
 struct State {
     kq: i32,
     next_root_id: u64,
+    next_serial: u64,
     roots: Vec<RootWatch>,
     nodes: HashMap<i32, NodeWatch>,
 }
@@ -156,6 +173,7 @@ impl State {
         State {
             kq,
             next_root_id: 1,
+            next_serial: 1,
             roots: Vec::new(),
             nodes: HashMap::new(),
         }
@@ -179,14 +197,32 @@ impl State {
         None
     }
 
-    fn open_and_register_fd(&self, path: &Path) -> Result<i32, Error> {
+    /// Whether `fd` still stands for the file it stood for when its event was read.
+    fn is_same_node(&self, fd: i32, serial: u64) -> bool {
+        self.nodes.get(&fd).is_some_and(|n| n.serial == serial)
+    }
+
+    fn add_node(&mut self, fd: i32, path: &Path, root_id: u64) {
+        let serial = self.next_serial;
+        self.next_serial += 1;
+        self.nodes.insert(
+            fd,
+            NodeWatch {
+                path: path.to_path_buf(),
+                is_dir: false,
+                children: HashMap::new(),
+                root_id,
+                serial,
+            },
+        );
+    }
+
+    fn open_and_register_fd(&self, path: &Path) -> std::io::Result<i32> {
         let c_path = c_path_bytes(path);
-        let fd = unsafe { c_open(c_path.as_ptr(), O_EVTONLY | O_CLOEXEC) };
+        // Without O_NONBLOCK, opening a pipe waits until somebody writes to it.
+        let fd = unsafe { c_open(c_path.as_ptr(), O_EVTONLY | O_CLOEXEC | O_NONBLOCK) };
         if fd < 0 {
-            return Err(Error::io(
-                format!("open(O_EVTONLY) failed for {}", path.display()),
-                Some(path.to_path_buf()),
-            ));
+            return Err(std::io::Error::last_os_error());
         }
 
         let kev = KEvent {
@@ -208,27 +244,29 @@ impl State {
             )
         };
         if rc < 0 {
+            let err = std::io::Error::last_os_error();
             unsafe { c_close(fd) };
-            return Err(Error::io(
-                format!("kevent(EVFILT_VNODE) failed for {}", path.display()),
-                Some(path.to_path_buf()),
-            ));
+            return Err(err);
         }
         Ok(fd)
     }
 
-    fn register_file(&mut self, root_id: u64, root_fds: &mut HashSet<i32>, path: &Path) {
-        if let Ok(fd) = self.open_and_register_fd(path) {
-            root_fds.insert(fd);
-            self.nodes.insert(
-                fd,
-                NodeWatch {
-                    path: path.to_path_buf(),
-                    is_dir: false,
-                    children: HashMap::new(),
-                    root_id,
-                },
-            );
+    /// Watches one file. Files which are gone again or may not be read are left out; an error
+    /// means that the process has no file descriptors left.
+    fn register_file(
+        &mut self,
+        root_id: u64,
+        root_fds: &mut HashSet<i32>,
+        path: &Path,
+    ) -> Result<(), Error> {
+        match self.open_and_register_fd(path) {
+            Ok(fd) => {
+                root_fds.insert(fd);
+                self.add_node(fd, path, root_id);
+                Ok(())
+            }
+            Err(e) if is_out_of_fds(&e) => Err(Error::os("open", path, &e)),
+            Err(_) => Ok(()),
         }
     }
 
@@ -239,53 +277,106 @@ impl State {
         dir: &Path,
         target_file: Option<&str>,
         recursive: bool,
-        emit_existing: bool,
-        out_events: &mut Vec<Event>,
+        mut created: Option<&mut Vec<Event>>,
     ) -> Result<(), Error> {
-        let fd = self.open_and_register_fd(dir)?;
-        let snapshot = read_dir_snapshot(dir);
-
+        let fd = self
+            .open_and_register_fd(dir)
+            .map_err(|e| Error::os("open", dir, &e))?;
         root_fds.insert(fd);
-        self.nodes.insert(
-            fd,
-            NodeWatch {
-                path: dir.to_path_buf(),
-                is_dir: true,
-                children: snapshot.clone(),
-                root_id,
-            },
-        );
+        self.add_node(fd, dir, root_id);
+        if let Some(node) = self.nodes.get_mut(&fd) {
+            node.is_dir = true;
+        }
+        let snapshot = match read_dir_snapshot(dir) {
+            Ok(s) => s,
+            Err(e) if is_out_of_fds(&e) => return Err(Error::os("read_dir", dir, &e)),
+            Err(_) => HashMap::new(),
+        };
+        if let Some(node) = self.nodes.get_mut(&fd) {
+            node.children = snapshot.clone();
+        }
 
         let mut subdirs: Vec<PathBuf> = Vec::new();
         for (name, child_entry) in snapshot {
             let child = dir.join(name.as_str());
             let matches = target_file.map_or(true, |t| name.as_str() == t);
-            if emit_existing && matches {
-                out_events.push(Event::new(EventKind::Create, child.clone()));
+            if let (Some(out), true) = (&mut created, matches) {
+                out.push(Event::new(EventKind::Create, child.clone()));
             }
             if child_entry.is_dir {
                 if recursive {
                     subdirs.push(child);
                 }
-            } else if matches {
-                self.register_file(root_id, root_fds, &child);
+            } else if matches && !child_entry.is_special {
+                self.register_file(root_id, root_fds, &child)?;
             }
         }
 
         if recursive {
             for sub in subdirs {
-                let _ = self.register_dir_tree(
+                let res = self.register_dir_tree(
                     root_id,
                     root_fds,
                     &sub,
                     None,
                     true,
-                    emit_existing,
-                    out_events,
+                    created.as_deref_mut(),
                 );
+                // A directory which is gone again or may not be read is left out.
+                if res.is_err() && !self.can_open() {
+                    return res;
+                }
             }
         }
         Ok(())
+    }
+
+    /// Whether the process has a file descriptor left.
+    fn can_open(&self) -> bool {
+        let fd = unsafe { c_open(b"/\0".as_ptr(), O_EVTONLY | O_CLOEXEC) };
+        if fd < 0 {
+            return false;
+        }
+        unsafe { c_close(fd) };
+        true
+    }
+
+    /// Watches a new file or directory below a root. If that fails, `Other` is reported for it.
+    fn register_new(
+        &mut self,
+        root_id: u64,
+        path: &Path,
+        entry: &ChildEntry,
+        emit_existing: bool,
+        sink: &mut EventSink,
+    ) {
+        let Some(ridx) = self.find_root_by_id(root_id) else {
+            return;
+        };
+        if entry.is_special || (entry.is_dir && !self.roots[ridx].recursive) {
+            return;
+        }
+        let mut fds = std::mem::take(&mut self.roots[ridx].fds);
+        let mut created: Vec<Event> = Vec::new();
+        let res = if entry.is_dir {
+            self.register_dir_tree(
+                root_id,
+                &mut fds,
+                path,
+                None,
+                true,
+                emit_existing.then_some(&mut created),
+            )
+        } else {
+            self.register_file(root_id, &mut fds, path)
+        };
+        self.roots[ridx].fds = fds;
+        for ev in created {
+            sink.send(ev);
+        }
+        if res.is_err() && path.exists() {
+            sink.send(Event::new(EventKind::Other, path.to_path_buf()));
+        }
     }
 
     fn close_fd(&mut self, fd: i32) {
@@ -494,23 +585,33 @@ fn drain_pipe(fd: i32) {
     }
 }
 
-fn read_dir_snapshot(dir: &Path) -> HashMap<String, ChildEntry> {
+fn is_out_of_fds(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(ENFILE) | Some(EMFILE))
+}
+
+fn read_dir_snapshot(dir: &Path) -> std::io::Result<HashMap<String, ChildEntry>> {
     let mut map: HashMap<String, ChildEntry> = HashMap::new();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return map;
-    };
-    for entry_res in entries {
-        let Ok(entry) = entry_res else {
-            continue;
-        };
+    for entry_res in fs::read_dir(dir)? {
+        let entry = entry_res?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+        let file_type = entry.file_type();
+        let is_special = file_type
+            .as_ref()
+            .is_ok_and(|ft| !ft.is_dir() && !ft.is_file() && !ft.is_symlink());
+        let is_dir = file_type.is_ok_and(|ft| ft.is_dir());
         let id = fs::symlink_metadata(entry.path())
             .ok()
             .map(|m| (m.dev(), m.ino()));
-        map.insert(name, ChildEntry { is_dir, id });
+        map.insert(
+            name,
+            ChildEntry {
+                is_dir,
+                is_special,
+                id,
+            },
+        );
     }
-    map
+    Ok(map)
 }
 
 fn watcher_loop(kq: i32, wake_rfd: i32, cmd_rx: mpsc::Receiver<Command>, mut sink: EventSink) {
@@ -537,8 +638,8 @@ fn watcher_loop(kq: i32, wake_rfd: i32, cmd_rx: mpsc::Receiver<Command>, mut sin
         let count = n as usize;
 
         let mut wake_triggered = false;
-        let mut dir_events: Vec<(i32, u32)> = Vec::new();
-        let mut file_events: Vec<(i32, u32)> = Vec::new();
+        let mut dir_events: Vec<(i32, u64, u32)> = Vec::new();
+        let mut file_events: Vec<(i32, u64, u32)> = Vec::new();
 
         for i in 0..count {
             let ev = events[i];
@@ -548,9 +649,9 @@ fn watcher_loop(kq: i32, wake_rfd: i32, cmd_rx: mpsc::Receiver<Command>, mut sin
                 let fd = ev.ident as i32;
                 if let Some(node) = state.nodes.get(&fd) {
                     if node.is_dir {
-                        dir_events.push((fd, ev.fflags));
+                        dir_events.push((fd, node.serial, ev.fflags));
                     } else {
-                        file_events.push((fd, ev.fflags));
+                        file_events.push((fd, node.serial, ev.fflags));
                     }
                 }
             }
@@ -577,15 +678,13 @@ fn watcher_loop(kq: i32, wake_rfd: i32, cmd_rx: mpsc::Receiver<Command>, mut sin
                         let root_id = state.next_root_id;
                         state.next_root_id += 1;
                         let mut fds: HashSet<i32> = HashSet::new();
-                        let mut ignored_events: Vec<Event> = Vec::new();
                         let res = state.register_dir_tree(
                             root_id,
                             &mut fds,
                             &watch_dir,
                             target_file.as_deref(),
                             recursive,
-                            false,
-                            &mut ignored_events,
+                            None,
                         );
                         match res {
                             Ok(()) => {
@@ -639,11 +738,15 @@ fn watcher_loop(kq: i32, wake_rfd: i32, cmd_rx: mpsc::Receiver<Command>, mut sin
 
         // Process directory updates first so removals/renames close stale child
         // fds before we inspect file vnode events.
-        for (fd, fflags) in dir_events {
-            handle_dir_event(&mut state, fd, fflags, &mut sink);
+        for (fd, serial, fflags) in dir_events {
+            if state.is_same_node(fd, serial) {
+                handle_dir_event(&mut state, fd, fflags, &mut sink);
+            }
         }
-        for (fd, fflags) in file_events {
-            handle_file_event(&mut state, fd, fflags, &mut sink);
+        for (fd, serial, fflags) in file_events {
+            if state.is_same_node(fd, serial) {
+                handle_file_event(&mut state, fd, fflags, &mut sink);
+            }
         }
     }
 
@@ -659,29 +762,50 @@ fn handle_dir_event(state: &mut State, fd: i32, fflags: u32, sink: &mut EventSin
         _ => return,
     };
 
-    if (fflags & (NOTE_DELETE | NOTE_REVOKE)) != 0 {
-        state.close_subtree(root_id, &dir_path);
-        return;
-    }
-
     let Some(root_idx) = state.find_root_by_id(root_id) else {
         return;
     };
-    let recursive = state.roots[root_idx].recursive;
+    let is_root = state.roots[root_idx].root_path == dir_path;
+
+    if (fflags & (NOTE_DELETE | NOTE_REVOKE)) != 0 {
+        state.close_subtree(root_id, &dir_path);
+        if is_root {
+            sink.send(Event::new(EventKind::Remove, dir_path));
+        }
+        return;
+    }
+    if is_root && (fflags & NOTE_RENAME) != 0 {
+        // Nobody watches the directory above, so the new name is not known.
+        state.close_subtree(root_id, &dir_path);
+        sink.send(Event::new(EventKind::Rename, dir_path));
+        return;
+    }
     let target_file = state.roots[root_idx].target_file.clone();
 
-    let new_children = read_dir_snapshot(&dir_path);
+    let Ok(new_children) = read_dir_snapshot(&dir_path) else {
+        // Not readable now is not the same as empty: keep what is known.
+        if dir_path.exists() {
+            sink.send(Event::new(EventKind::Other, dir_path));
+        }
+        return;
+    };
 
     let mut removed: Vec<(String, ChildEntry)> = Vec::new();
     for (name, child_entry) in old_children.iter() {
-        if !new_children.contains_key(name) {
+        if new_children
+            .get(name)
+            .map_or(true, |new| child_entry.is_replaced_by(new))
+        {
             removed.push((name.clone(), *child_entry));
         }
     }
 
     let mut added: Vec<(String, ChildEntry)> = Vec::new();
     for (name, child_entry) in new_children.iter() {
-        if !old_children.contains_key(name) {
+        if old_children
+            .get(name)
+            .map_or(true, |old| old.is_replaced_by(child_entry))
+        {
             added.push((name.clone(), *child_entry));
         }
     }
@@ -698,7 +822,7 @@ fn handle_dir_event(state: &mut State, fd: i32, fflags: u32, sink: &mut EventSin
 
     if same_inode {
         let old_name = removed[0].0.clone();
-        let is_dir = removed[0].1.is_dir;
+        let new_entry = added[0].1;
         let new_name = added[0].0.clone();
         let old_path = dir_path.join(old_name.as_str());
         let new_path = dir_path.join(new_name.as_str());
@@ -710,35 +834,12 @@ fn handle_dir_event(state: &mut State, fd: i32, fflags: u32, sink: &mut EventSin
 
         state.close_subtree(root_id, &old_path);
 
-        if is_dir {
-            if recursive {
-                if let Some(ridx) = state.find_root_by_id(root_id) {
-                    let mut fds = std::mem::take(&mut state.roots[ridx].fds);
-                    let mut ignored_events: Vec<Event> = Vec::new();
-                    let _ = state.register_dir_tree(
-                        root_id,
-                        &mut fds,
-                        &new_path,
-                        None,
-                        true,
-                        false,
-                        &mut ignored_events,
-                    );
-                    state.roots[ridx].fds = fds;
-                }
-            }
-        } else {
-            let watch_new = match &target_file {
-                None => true,
-                Some(t) => new_name.as_str() == t.as_str(),
-            };
-            if watch_new {
-                if let Some(ridx) = state.find_root_by_id(root_id) {
-                    let mut fds = std::mem::take(&mut state.roots[ridx].fds);
-                    state.register_file(root_id, &mut fds, &new_path);
-                    state.roots[ridx].fds = fds;
-                }
-            }
+        let watch_new = match &target_file {
+            None => true,
+            Some(t) => new_name.as_str() == t.as_str(),
+        };
+        if watch_new {
+            state.register_new(root_id, &new_path, &new_entry, false, sink);
         }
 
         if matched {
@@ -760,7 +861,6 @@ fn handle_dir_event(state: &mut State, fd: i32, fflags: u32, sink: &mut EventSin
     }
 
     for (name, child_entry) in added {
-        let is_dir = child_entry.is_dir;
         let p = dir_path.join(name.as_str());
         let matched = match &target_file {
             None => true,
@@ -769,32 +869,8 @@ fn handle_dir_event(state: &mut State, fd: i32, fflags: u32, sink: &mut EventSin
         if matched {
             sink.send(Event::new(EventKind::Create, p.clone()));
         }
-        if is_dir {
-            if recursive {
-                if let Some(ridx) = state.find_root_by_id(root_id) {
-                    let mut fds = std::mem::take(&mut state.roots[ridx].fds);
-                    let mut created_events: Vec<Event> = Vec::new();
-                    let _ = state.register_dir_tree(
-                        root_id,
-                        &mut fds,
-                        &p,
-                        None,
-                        true,
-                        true,
-                        &mut created_events,
-                    );
-                    state.roots[ridx].fds = fds;
-                    for ev in created_events {
-                        sink.send(ev);
-                    }
-                }
-            }
-        } else if matched {
-            if let Some(ridx) = state.find_root_by_id(root_id) {
-                let mut fds = std::mem::take(&mut state.roots[ridx].fds);
-                state.register_file(root_id, &mut fds, &p);
-                state.roots[ridx].fds = fds;
-            }
+        if matched {
+            state.register_new(root_id, &p, &child_entry, true, sink);
         }
     }
 }
@@ -811,11 +887,12 @@ fn handle_file_event(state: &mut State, fd: i32, fflags: u32, sink: &mut EventSi
         // new file now occupies the same path. Re-open the new inode and report
         // a Modify event.
         if file_path.exists() {
-            if let Some(ridx) = state.find_root_by_id(root_id) {
-                let mut fds = std::mem::take(&mut state.roots[ridx].fds);
-                state.register_file(root_id, &mut fds, &file_path);
-                state.roots[ridx].fds = fds;
-            }
+            let entry = ChildEntry {
+                is_dir: false,
+                is_special: false,
+                id: None,
+            };
+            state.register_new(root_id, &file_path, &entry, false, sink);
             sink.send(Event::new(EventKind::Modify, file_path));
         }
         return;

@@ -11,6 +11,17 @@
 //!   recursive directory tracking.
 //! - **Other targets** (BSD, WASI, JS / Wasm): stub returning [`ErrorKind::Unsupported`].
 //!
+//! # Limits
+//!
+//! - On macOS each watched file and directory needs an open file descriptor. A process started from
+//!   the Finder may have only 256 of them, a shell has more (`ulimit -n`). If they run out,
+//!   [`Watcher::watch`] returns an error and watches nothing.
+//! - On Linux each watched directory needs an inotify watch, and
+//!   `/proc/sys/fs/inotify/max_user_watches` limits them. [`Watcher::watch`] returns an error if
+//!   they run out.
+//! - When a watched directory itself is removed or renamed, its path is reported and the watch
+//!   should be made again: call [`Watcher::watch`] if the directory comes back.
+//!
 //! Dropping a [`Watcher`] or [`Debouncer`] cleanly signals its background
 //! thread to exit and joins it with zero handle or file descriptor leaks.
 //!
@@ -103,7 +114,8 @@ pub enum EventKind {
     Remove,
     /// A file or directory was renamed or moved.
     Rename,
-    /// Any other or uncategorized filesystem notification.
+    /// Something changed, but it is not known what: the system's queue of events overflowed, or a
+    /// new directory could not be read or watched. Scan the reported path again.
     Other,
 }
 
@@ -188,6 +200,15 @@ impl Error {
 
     pub(crate) fn io(message: String, path: Option<PathBuf>) -> Error {
         Error::new(ErrorKind::Io, message, path)
+    }
+
+    /// An I/O error with the operating system's own reason in the message.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn os(what: &str, path: &Path, err: &std::io::Error) -> Error {
+        Error::io(
+            format!("{} failed for {}: {}", what, path.display(), err),
+            Some(path.to_path_buf()),
+        )
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -283,6 +304,14 @@ pub(crate) fn normalize_path(path: &Path) -> Result<PathBuf, Error> {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
+                // `..` after a link leads to the parent of the directory it points to.
+                let is_link =
+                    std::fs::symlink_metadata(&out).is_ok_and(|m| m.file_type().is_symlink());
+                if is_link {
+                    if let Ok(real) = std::fs::canonicalize(&out) {
+                        out = real;
+                    }
+                }
                 out.pop();
             }
             other => out.push(other.as_os_str()),
@@ -340,6 +369,9 @@ impl Watcher {
 
     /// Creates a new watcher that invokes `f` on the background watcher thread
     /// for each observed [`Event`].
+    ///
+    /// Do not call [`Watcher::watch`] or [`Watcher::unwatch`] from `f`: they wait for the thread
+    /// that runs `f`, so they would never return.
     ///
     /// # Examples
     ///
